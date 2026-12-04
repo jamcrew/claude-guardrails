@@ -293,7 +293,7 @@ check("bash-guard: four shell -c levels fail closed",
 code, out, err = run_guard(BG, bash("sed -n 1,2p /Users/x/repo/a.py"))
 check("bash-guard: agent sed read (no -i) allows", code == 0 and out == "", out + err)
 
-code, out, err = run_guard(BG, bash("cat > \"$SCRATCH/a.py\" <<'E'"))
+code, out, err = run_guard(BG, bash("cat > \"%s/a.py\" <<'E'" % SCRATCH))
 check("bash-guard: agent quoted /tmp-style redirect allows",
       code == 0 and out == "", out + err)
 
