@@ -7,7 +7,7 @@
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
     "install.sh": "e88f51a4519b21d1f95dfe3290b3ef89b6109ac2e97a80614d7671433161213b",
     "rules/RULES.md": "cd7789b5b53288f7554f1fae98f59563e5fd0893b16980495705fc8e0333bf60",
-    "update.sh": "9396f340bb53d6c91cacb9994da3e8d3f9bccc37911ee058118522ddcc210356"
+    "update.sh": "0befa1424b3ce2a5868a61edef1af30fb75f2c8f269ca214247d61b631361ae4"
   },
-  "version": 2
+  "version": 3
 }

@@ -72,9 +72,15 @@ cat >"$UPDATE_TMP" <<'GUARDRAILS_UPDATE_SCRIPT'
 #!/bin/sh
 # update.sh - fetch, verify and install the newest signed guardrails kit.
 #
-# BASE is $GUARDRAILS_BASE, or the public repo. It may be an http(s) URL or a
-# local folder (tests use a folder). Every update must verify against the
-# public key pinned at ~/.claude/guardrails/signing-public.pem.
+# BASE is $GUARDRAILS_BASE, or one exact commit of the public repo. It may be
+# an http(s) URL or a local folder (tests use a folder). Every update must
+# verify against the public key pinned at
+# ~/.claude/guardrails/signing-public.pem.
+#
+# raw.githubusercontent.com caches each file on its own, so right after a push
+# it can serve the old manifest.json beside the new manifest.sig. To avoid
+# that, the updater first resolves the newest commit of main and fetches every
+# file from that commit's own URL.
 set -u
 
 log() {
@@ -84,8 +90,7 @@ log() {
 HOME_DIR=${HOME:-}
 [ -n "$HOME_DIR" ] || { log "HOME is not set"; exit 1; }
 
-BASE=${GUARDRAILS_BASE:-https://raw.githubusercontent.com/jamcrew/claude-guardrails/main}
-BASE=${BASE%/}
+BASE=${GUARDRAILS_BASE:-}
 INSTALLED=$HOME_DIR/.claude/guardrails
 PINNED=$INSTALLED/signing-public.pem
 
@@ -93,6 +98,38 @@ if [ ! -f "$PINNED" ]; then
     log "no pinned key; nothing installed"
     exit 1
 fi
+
+if [ -z "$BASE" ]; then
+    SHA_URL=${GUARDRAILS_SHA_URL:-https://api.github.com/repos/jamcrew/claude-guardrails/commits/main}
+    RAW_PREFIX=${GUARDRAILS_RAW_PREFIX:-https://raw.githubusercontent.com/jamcrew/claude-guardrails}
+    RAW_PREFIX=${RAW_PREFIX%/}
+
+    no_version() {
+        log "cannot resolve the newest version; nothing installed"
+        exit 1
+    }
+
+    case "$SHA_URL" in
+        http://*|https://*)
+            SHA=$(curl -fsSL --max-time 30 \
+                -H 'Accept: application/vnd.github.sha' "$SHA_URL" 2>/dev/null)
+            ;;
+        *)
+            SHA=$(cat "$SHA_URL" 2>/dev/null)
+            ;;
+    esac
+
+    [ -n "$SHA" ] || no_version
+    SHA=$(printf '%s' "$SHA" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ ${#SHA} -eq 40 ] || no_version
+    case "$SHA" in
+        *[!0-9a-f]*) no_version ;;
+    esac
+
+    BASE="$RAW_PREFIX/$SHA"
+    log "installing from $(printf '%s' "$SHA" | cut -c 1-8)"
+fi
+BASE=${BASE%/}
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/guardrails-update.XXXXXX") || {
     log "cannot create a temp folder; nothing installed"

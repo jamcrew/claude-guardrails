@@ -111,6 +111,15 @@ def update(home, base):
                     "GUARDRAILS_NO_LAUNCHCTL": "1"})
 
 
+def update_commit(home, sha_url, raw_prefix):
+    """update.sh with no GUARDRAILS_BASE: resolve the SHA, fetch from it."""
+    return run(["sh", os.path.join(ROOT, "update.sh")],
+               env={"HOME": home, "GUARDRAILS_BASE": "",
+                    "GUARDRAILS_SHA_URL": sha_url,
+                    "GUARDRAILS_RAW_PREFIX": raw_prefix,
+                    "GUARDRAILS_NO_LAUNCHCTL": "1"})
+
+
 def copy_kit(dest):
     os.makedirs(dest, exist_ok=True)
     rels = ["install.sh", "update.sh", "rules/RULES.md"]
@@ -506,6 +515,64 @@ try:
           code != 0 and "no pinned key; nothing installed" in out, out + err)
     check("update: no pinned key installs nothing",
           not os.path.exists(os.path.join(HOME6, ".claude", "guardrails")))
+
+    # ----------------------- update fetches one exact commit of main
+    # A stale kit sits at the prefix root and the newest one in the commit's
+    # folder; only the commit's folder may be installed.
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+    RAW = os.path.join(T, "raw")
+    copy_kit(RAW)
+
+    code, out, err = sign(11)
+    check("sign.sh: signs version 11", code == 0, out + err)
+    copy_kit(os.path.join(RAW, SHA))
+
+    SHA_FILE = os.path.join(T, "sha.txt")
+    write(SHA_FILE, SHA + "\n")
+    HOME8 = os.path.join(T, "home8")
+    os.makedirs(os.path.join(HOME8, ".claude", "guardrails"))
+    write(pinned(HOME8), read(TESTPUB))
+
+    code, out, err = update_commit(HOME8, SHA_FILE, RAW)
+    check("update: a resolved SHA installs", code == 0, out + err)
+    check("update: installs the commit's kit, not the prefix root",
+          installed_version(HOME8) == 11, repr(installed_version(HOME8)))
+    check("update: logs the short SHA",
+          "installing from " + SHA[:8] in out, repr(out))
+
+    JUNK = os.path.join(T, "sha-junk.txt")
+    write(JUNK, "z" * 40 + "\n")
+    code, out, err = update_commit(HOME8, JUNK, RAW)
+    check("update: a SHA that is not hex is refused",
+          code != 0 and "cannot resolve the newest version; nothing installed"
+          in out, out + err)
+    check("update: a junk SHA keeps the previous version",
+          installed_version(HOME8) == 11)
+
+    SHORT = os.path.join(T, "sha-short.txt")
+    write(SHORT, SHA[:-1] + "\n")
+    code, out, err = update_commit(HOME8, SHORT, RAW)
+    check("update: a short SHA is refused",
+          code != 0 and "cannot resolve the newest version; nothing installed"
+          in out, out + err)
+    check("update: a short SHA keeps the previous version",
+          installed_version(HOME8) == 11)
+
+    code, out, err = update_commit(HOME8, os.path.join(T, "sha-missing.txt"),
+                                   RAW)
+    check("update: a missing SHA file is refused",
+          code != 0 and "cannot resolve the newest version; nothing installed"
+          in out, out + err)
+    check("update: a missing SHA file keeps the previous version",
+          installed_version(HOME8) == 11)
+
+    code, out, err = run(["sh", os.path.join(ROOT, "update.sh")],
+                         env={"HOME": HOME8,
+                              "GUARDRAILS_BASE": os.path.join(RAW, SHA),
+                              "GUARDRAILS_SHA_URL": JUNK,
+                              "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    check("update: GUARDRAILS_BASE skips the SHA lookup",
+          code == 0 and "up to date (11)" in out, out + err)
 
     # ------------------------------------------------ build-mosyle.sh output
     os.makedirs(os.path.join(ROOT, "mosyle"), exist_ok=True)
