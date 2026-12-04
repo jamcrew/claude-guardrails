@@ -19,6 +19,8 @@ LOCK=${CLT_LOCK:-/var/run/jamcrew-clt.lock}
 NOW=${CLT_NOW:-$(date +%s)}
 CHECK_EVERY=${CLT_CHECK_EVERY:-604800}
 LOCK_STALE=${CLT_LOCK_STALE:-7200}
+LIST_TIMEOUT=${CLT_LIST_TIMEOUT:-600}
+INSTALL_TIMEOUT=${CLT_INSTALL_TIMEOUT:-2700}
 
 STAMP=$STATE_DIR/clt-last-check
 LOCK_TAKEN=0
@@ -119,6 +121,39 @@ make_tmp() {
     return 0
 }
 
+# run_limited <seconds> <command...>: run a command under a time limit. Its
+# exit status is returned, or 124 when it was stopped at the limit. macOS has
+# no timeout command, so the call runs in the background and is polled once a
+# second; at the limit it gets TERM, then KILL five seconds later if it is
+# still alive.
+run_limited() {
+    limit=$1
+    shift
+    "$@" &
+    pid=$!
+    waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$limit" ]; then
+            kill -TERM "$pid" 2>/dev/null
+            grace=0
+            while kill -0 "$pid" 2>/dev/null; do
+                if [ "$grace" -ge 5 ]; then
+                    kill -KILL "$pid" 2>/dev/null
+                    break
+                fi
+                sleep 1
+                grace=$((grace + 1))
+            done
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+    return $?
+}
+
 write_stamp() {
     mkdir -p "$STATE_DIR" && printf '%s\n' "$NOW" >"$STAMP"
 }
@@ -144,7 +179,13 @@ if ready; then
         log "cannot create a temp file"
         exit 0
     fi
-    if ! "$SOFTWAREUPDATE" -l >"$TMP_OUT" 2>&1; then
+    run_limited "$LIST_TIMEOUT" "$SOFTWAREUPDATE" -l >"$TMP_OUT" 2>&1
+    status=$?
+    if [ "$status" -eq 124 ]; then
+        log "cannot list Software Update (timed out after ${LIST_TIMEOUT}s); will check again next run"
+        exit 0
+    fi
+    if [ "$status" -ne 0 ]; then
         log "cannot list Software Update; will check again next run"
         exit 0
     fi
@@ -155,13 +196,18 @@ if ready; then
         exit 0
     fi
     log "updating Command Line Tools: $label"
-    "$SOFTWAREUPDATE" -i "$label" >"$TMP_OUT" 2>&1
+    run_limited "$INSTALL_TIMEOUT" "$SOFTWAREUPDATE" -i "$label" \
+        >"$TMP_OUT" 2>&1
     status=$?
     if [ "$status" -eq 0 ]; then
         log "Command Line Tools updated"
         exit 0
     fi
-    log "Command Line Tools update failed (exit $status)"
+    if [ "$status" -eq 124 ]; then
+        log "Command Line Tools update failed (timed out after ${INSTALL_TIMEOUT}s)"
+    else
+        log "Command Line Tools update failed (exit $status)"
+    fi
     show_tail "$TMP_OUT"
     if ready; then
         exit 0
@@ -179,8 +225,14 @@ if ! make_tmp; then
 fi
 touch "$MARKER"
 MARKER_MADE=1
-if ! "$SOFTWAREUPDATE" -l >"$TMP_OUT" 2>&1; then
-    log "cannot list Software Update; not installed"
+run_limited "$LIST_TIMEOUT" "$SOFTWAREUPDATE" -l >"$TMP_OUT" 2>&1
+status=$?
+if [ "$status" -ne 0 ]; then
+    if [ "$status" -eq 124 ]; then
+        log "cannot list Software Update (timed out after ${LIST_TIMEOUT}s); not installed"
+    else
+        log "cannot list Software Update; not installed"
+    fi
     rm -f "$MARKER"
     exit 1
 fi
@@ -191,9 +243,15 @@ if [ -z "$label" ]; then
     exit 1
 fi
 log "installing Command Line Tools: $label"
-"$SOFTWAREUPDATE" -i "$label" >"$TMP_OUT" 2>&1
+run_limited "$INSTALL_TIMEOUT" "$SOFTWAREUPDATE" -i "$label" \
+    >"$TMP_OUT" 2>&1
 status=$?
 rm -f "$MARKER"
+if [ "$status" -eq 124 ]; then
+    log "Command Line Tools install failed (timed out after ${INSTALL_TIMEOUT}s)"
+    show_tail "$TMP_OUT"
+    exit 1
+fi
 if ! ready; then
     "$XCODE_SELECT" --switch "$CLT_DIR" >/dev/null 2>&1
 fi

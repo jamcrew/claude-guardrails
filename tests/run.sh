@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.getcwd()
 T = tempfile.mkdtemp(prefix="guardrails-tests-")
@@ -244,6 +245,8 @@ def clt_env(f, now=CLT_NOW):
         "CLT_NOW": str(now),
         "CLT_CHECK_EVERY": "604800",
         "CLT_LOCK_STALE": "7200",
+        "CLT_LIST_TIMEOUT": "30",
+        "CLT_INSTALL_TIMEOUT": "30",
         "TMPDIR": f,
         "PATH": os.path.join(f, "stubs") + ":" + os.environ.get("PATH", ""),
     }
@@ -260,6 +263,9 @@ def clt_fakes(f):
     marker = shlex.quote(os.path.join(f, "marker"))
     clt_dir = shlex.quote(os.path.join(f, "CLT"))
     listing = shlex.quote(os.path.join(f, "list"))
+    hangl = shlex.quote(os.path.join(f, "hang-l"))
+    hangi = shlex.quote(os.path.join(f, "hang-i"))
+    hung = shlex.quote(os.path.join(f, "hung.pid"))
 
     write(xs, "#!/bin/sh\n"
               'if [ "${1:-}" = "-p" ]; then\n'
@@ -291,6 +297,10 @@ def clt_fakes(f):
               "esac\n"
               'case "$1" in\n'
               "    -l)\n"
+              "        if [ -f " + hangl + " ]; then\n"
+              "            printf '%s\\n' \"$$\" >" + hung + "\n"
+              "            sleep 60\n"
+              "        fi\n"
               "        if [ -f " + listing + " ]; then\n"
               "            cat " + listing + "\n"
               "        fi\n"
@@ -303,6 +313,10 @@ def clt_fakes(f):
               '        exit "$rc"\n'
               "        ;;\n"
               "    -i)\n"
+              "        if [ -f " + hangi + " ]; then\n"
+              "            printf '%s\\n' \"$$\" >" + hung + "\n"
+              "            sleep 60\n"
+              "        fi\n"
               "        printf 'Downloading\\n'\n"
               "        printf 'Done\\n'\n"
               "        rc=0\n"
@@ -365,6 +379,16 @@ def clt_stamp_text(f):
     if not os.path.exists(p):
         return ""
     return read(p).decode().strip()
+
+
+def clt_hung_alive(f):
+    """True while the fake softwareupdate that hung is still running."""
+    pid = int(read(os.path.join(f, "hung.pid")).decode().strip())
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 def clt_run(f, now=CLT_NOW):
@@ -1295,6 +1319,63 @@ try:
     check("clt: takes over an old lock",
           code == 0 and any(l.startswith("-i ") for l in ocalls),
           out + err + repr(ocalls))
+
+    fhi = os.path.join(T, "clt-hang-install")
+    clt_fakes(fhi)
+    write(os.path.join(fhi, "list"), CLT_LIST_REAL)
+    write(os.path.join(fhi, "hang-i"), "")
+    started = time.time()
+    code, out, err = run(["sh", CLT],
+                         env=dict(clt_env(fhi), CLT_INSTALL_TIMEOUT="2"))
+    elapsed = time.time() - started
+    check("clt: a hung install times out",
+          code == 1 and elapsed < 20
+          and "Command Line Tools install failed (timed out after 2s)" in out
+          and not clt_hung_alive(fhi)
+          and not os.path.exists(os.path.join(fhi, "marker"))
+          and not os.path.exists(os.path.join(fhi, "lock"))
+          and not os.path.exists(clt_stamp(fhi)),
+          out + err + repr((code, elapsed)))
+
+    fhl = os.path.join(T, "clt-hang-list")
+    clt_fakes(fhl)
+    write(os.path.join(fhl, "hang-l"), "")
+    started = time.time()
+    code, out, err = run(["sh", CLT],
+                         env=dict(clt_env(fhl), CLT_LIST_TIMEOUT="2"))
+    elapsed = time.time() - started
+    check("clt: a hung listing times out",
+          code == 1 and elapsed < 20
+          and "cannot list Software Update (timed out after 2s); not installed"
+          in out
+          and not clt_hung_alive(fhl),
+          out + err + repr((code, elapsed)))
+
+    fhw = os.path.join(T, "clt-hang-weekly")
+    clt_fakes(fhw)
+    clt_ready(fhw)
+    write(clt_stamp(fhw), str(CLT_NOW - 691200))
+    write(os.path.join(fhw, "hang-l"), "")
+    code, out, err = run(["sh", CLT],
+                         env=dict(clt_env(fhw), CLT_LIST_TIMEOUT="2"))
+    check("clt: a hung weekly check keeps a ready Mac ready",
+          code == 0
+          and "cannot list Software Update (timed out after 2s); "
+              "will check again next run" in out
+          and clt_stamp_text(fhw) == str(CLT_NOW - 691200), out + err)
+
+    fhu = os.path.join(T, "clt-hang-update")
+    clt_fakes(fhu)
+    clt_ready(fhu)
+    write(clt_stamp(fhu), str(CLT_NOW - 691200))
+    write(os.path.join(fhu, "list"), CLT_LIST_REAL)
+    write(os.path.join(fhu, "hang-i"), "")
+    code, out, err = run(["sh", CLT],
+                         env=dict(clt_env(fhu), CLT_INSTALL_TIMEOUT="2"))
+    check("clt: a hung update keeps a ready Mac ready",
+          code == 0
+          and "Command Line Tools update failed (timed out after 2s)" in out,
+          out + err)
 
     # ----------------------------------------------------- the hooks' own tests
     code, out, err = run(["sh", os.path.join(ROOT, "hooks", "tests.sh")],
