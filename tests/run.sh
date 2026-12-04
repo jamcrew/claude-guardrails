@@ -9,6 +9,7 @@ import glob
 import hashlib
 import json
 import os
+import platform
 import plistlib
 import re
 import shlex
@@ -38,6 +39,7 @@ def check(name, cond, detail=""):
 def run(args, env=None, data=None, cwd=ROOT, timeout=180):
     e = dict(os.environ)
     e.setdefault("GUARDRAILS_NO_LAUNCHCTL", "1")
+    e.setdefault("GUARDRAILS_PYTHON_CANDIDATES", sys.executable)
     if env:
         e.update(env)
     p = subprocess.run(args, cwd=cwd, env=e, input=data,
@@ -70,6 +72,30 @@ def sha256(path):
 
 def mode(path):
     return os.stat(path).st_mode & 0o777
+
+
+def fake_python(path, tag):
+    """A stand-in interpreter: prints its tag and its arguments."""
+    write(path, "#!/bin/sh\nprintf '" + tag + ":%s\\n' \"$*\"\n")
+    os.chmod(path, 0o755)
+
+
+def fake_xcode_select(path, folder=None):
+    """A stand-in xcode-select: prints a developer folder, or exits 2."""
+    if folder is None:
+        write(path, "#!/bin/sh\nexit 2\n")
+    else:
+        write(path, "#!/bin/sh\nprintf '%s\\n' " + shlex.quote(folder) + "\n")
+    os.chmod(path, 0o755)
+
+
+def tree_hashes(root):
+    out = {}
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            p = os.path.join(dirpath, name)
+            out[os.path.relpath(p, root)] = sha256(p)
+    return out
 
 
 def install(home, env=None):
@@ -106,10 +132,12 @@ def hook_pairs(settings):
     return out
 
 
-def update(home, base):
-    return run(["sh", os.path.join(ROOT, "update.sh")],
-               env={"HOME": home, "GUARDRAILS_BASE": base,
-                    "GUARDRAILS_NO_LAUNCHCTL": "1"})
+def update(home, base, env=None):
+    e = {"HOME": home, "GUARDRAILS_BASE": base,
+         "GUARDRAILS_NO_LAUNCHCTL": "1"}
+    if env:
+        e.update(env)
+    return run(["sh", os.path.join(ROOT, "update.sh")], env=e)
 
 
 def update_commit(home, sha_url, raw_prefix):
@@ -432,13 +460,17 @@ try:
     pairs = hook_pairs(settings)
     want = [
         ("PreToolUse", "Write|Edit|MultiEdit|NotebookEdit",
-         'python3 "$HOME/.claude/guardrails/hooks/code-guard.py"', 10),
+         '"$HOME/.claude/guardrails/python3" '
+         '"$HOME/.claude/guardrails/hooks/code-guard.py"', 10),
         ("PreToolUse", "Bash",
-         'python3 "$HOME/.claude/guardrails/hooks/bash-guard.py"', 10),
+         '"$HOME/.claude/guardrails/python3" '
+         '"$HOME/.claude/guardrails/hooks/bash-guard.py"', 10),
         ("SubagentStart", None,
-         'python3 "$HOME/.claude/guardrails/hooks/subagent-start.py"', 5),
+         '"$HOME/.claude/guardrails/python3" '
+         '"$HOME/.claude/guardrails/hooks/subagent-start.py"', 5),
         ("SessionStart", "startup|resume|clear|compact",
-         'python3 "$HOME/.claude/guardrails/hooks/session-start.py"', 5),
+         '"$HOME/.claude/guardrails/python3" '
+         '"$HOME/.claude/guardrails/hooks/session-start.py"', 5),
     ]
     check("install: settings.json holds exactly the four hooks",
           sorted(pairs) == sorted(want), repr(pairs))
@@ -473,6 +505,12 @@ try:
           os.path.isfile(launcher)
           and read(launcher) == launcher_body,
           repr(read(launcher)) if os.path.exists(launcher) else "missing")
+
+    check("install: writes the python launcher",
+          os.path.isfile(os.path.join(dest, "python3"))
+          and mode(os.path.join(dest, "python3")) == 0o755,
+          oct(mode(os.path.join(dest, "python3")))
+          if os.path.exists(os.path.join(dest, "python3")) else "missing")
 
     try:
         with open(plist, "rb") as f:
@@ -588,6 +626,123 @@ try:
           read(md7).decode().splitlines().count(
               "@~/.claude/guardrails/RULES.md") == 1)
 
+    # --------------------------------------------- picking the python3 launcher
+    pfirst = os.path.join(T, "py-first")
+    os.makedirs(pfirst)
+    fake_python(os.path.join(pfirst, "b"), "b")
+    fake_python(os.path.join(pfirst, "c"), "c")
+    fake_xcode_select(os.path.join(pfirst, "xcode-select"))
+    repfirst = os.path.join(T, "home-py-first")
+    code, out, err = install(repfirst, env={
+        "GUARDRAILS_PYTHON_CANDIDATES": " ".join([
+            os.path.join(pfirst, "missing"),
+            os.path.join(pfirst, "b"),
+            os.path.join(pfirst, "c")]),
+        "GUARDRAILS_XCODE_SELECT": os.path.join(pfirst, "xcode-select"),
+    })
+    code, out, err = run([os.path.join(repfirst, ".claude", "guardrails",
+                                       "python3"), "-c", "x"])
+    check("python launcher: runs the first candidate that exists",
+          code == 0 and out == "b:-c x\n", repr(out) + err)
+
+    pdev = os.path.join(T, "py-dev")
+    os.makedirs(os.path.join(pdev, "dev", "usr", "bin"))
+    fake_python(os.path.join(pdev, "dev", "usr", "bin", "python3"), "dev")
+    fake_xcode_select(os.path.join(pdev, "xcode-select"),
+                      os.path.join(pdev, "dev"))
+    home_pdev = os.path.join(T, "home-py-dev")
+    code, out, err = install(home_pdev, env={
+        "GUARDRAILS_PYTHON_CANDIDATES": " ".join([
+            os.path.join(pdev, "missing1"),
+            os.path.join(pdev, "missing2")]),
+        "GUARDRAILS_XCODE_SELECT": os.path.join(pdev, "xcode-select"),
+    })
+    code, out, err = run([os.path.join(home_pdev, ".claude", "guardrails",
+                                       "python3"), "-V"])
+    check("python launcher: falls back to the selected developer tools",
+          code == 0 and out == "dev:-V\n", repr(out) + err)
+
+    pnone = os.path.join(T, "py-none")
+    os.makedirs(pnone)
+    fake_python(os.path.join(pnone, "b"), "b")
+    fake_xcode_select(os.path.join(pnone, "xcode-select"))
+    home_pnone = os.path.join(T, "home-py-none")
+    install(home_pnone, env={
+        "GUARDRAILS_PYTHON_CANDIDATES": os.path.join(pnone, "b"),
+        "GUARDRAILS_XCODE_SELECT": os.path.join(pnone, "xcode-select"),
+    })
+    os.unlink(os.path.join(pnone, "b"))
+    code, out, err = run([os.path.join(home_pnone, ".claude", "guardrails",
+                                       "python3"), "-c", "x"])
+    check("python launcher: no python is a clear failure",
+          code == 127 and "no python3 on this Mac" in err, out + err)
+
+    # ------------------------------------------ the old hook commands are replaced
+    home_old = os.path.join(T, "home-old-py")
+    old_cmds = [
+        'python3 "$HOME/.claude/guardrails/hooks/code-guard.py"',
+        'python3 "$HOME/.claude/guardrails/hooks/bash-guard.py"',
+        'python3 "$HOME/.claude/guardrails/hooks/subagent-start.py"',
+        'python3 "$HOME/.claude/guardrails/hooks/session-start.py"',
+    ]
+    write(os.path.join(home_old, ".claude", "settings.json"), json.dumps({
+        "hooks": {
+            "PreToolUse": [
+                {"matcher": "Write|Edit|MultiEdit|NotebookEdit",
+                 "hooks": [{"type": "command", "command": old_cmds[0],
+                            "timeout": 10}]},
+                {"matcher": "Bash",
+                 "hooks": [{"type": "command", "command": old_cmds[1],
+                            "timeout": 10}]},
+            ],
+            "SubagentStart": [
+                {"hooks": [{"type": "command", "command": old_cmds[2],
+                            "timeout": 5}]},
+            ],
+            "SessionStart": [
+                {"matcher": "startup|resume|clear|compact",
+                 "hooks": [{"type": "command", "command": old_cmds[3],
+                            "timeout": 5}]},
+            ],
+            "Stop": [
+                {"hooks": [{"type": "command", "command": "echo keep"}]},
+            ],
+        },
+    }, indent=2) + "\n")
+    code, out, err = install(home_old)
+    cmds_old = [p[2] for p in hook_pairs(load_settings(home_old))]
+    check("install: replaces the old python3 hook commands",
+          code == 0
+          and not any(c in cmds_old for c in old_cmds)
+          and all(cmds_old.count(p[2]) == 1 for p in want)
+          and "echo keep" in cmds_old, repr(cmds_old) + err)
+
+    # ------------------------------------------ install refuses to run without python
+    pnopy = os.path.join(T, "py-none-install")
+    pnopy_bin = os.path.join(pnopy, "bin")
+    os.makedirs(pnopy_bin)
+    recorded = os.path.join(pnopy, "called")
+    write(os.path.join(pnopy_bin, "python3"),
+          "#!/bin/sh\n: >" + shlex.quote(recorded) + "\nexit 0\n")
+    os.chmod(os.path.join(pnopy_bin, "python3"), 0o755)
+    fake_xcode_select(os.path.join(pnopy, "xcode-select"))
+    home_pnopy = os.path.join(T, "home-py-none-install")
+    seeded = b'{"theme": "dark"}\n'
+    settings_pnopy = os.path.join(home_pnopy, ".claude", "settings.json")
+    write(settings_pnopy, seeded)
+    code, out, err = install(home_pnopy, env={
+        "GUARDRAILS_PYTHON_CANDIDATES": " ".join([
+            os.path.join(pnopy, "missing1"),
+            os.path.join(pnopy, "missing2")]),
+        "GUARDRAILS_XCODE_SELECT": os.path.join(pnopy, "xcode-select"),
+        "PATH": pnopy_bin + ":" + os.environ.get("PATH", ""),
+    })
+    check("install: no python is a clear failure",
+          code != 0
+          and "no python3 on this Mac; nothing installed" in err
+          and not os.path.exists(recorded)
+          and read(settings_pnopy) == seeded, repr(out + err))
+
     # ------------------------------------------------------- sign and update
     write(PUB, read(TESTPUB))
     code, out, err = sign(7)
@@ -630,6 +785,10 @@ try:
 
     code, out, err = update(HOME5, BASE1)
     check("update: installs a signed version 7", code == 0, out + err)
+    check("update: logs which python it used",
+          ("python: %s %s" % (sys.executable,
+                              platform.python_version())) in out,
+          repr(out))
     check("update: installed version is 7", installed_version(HOME5) == 7,
           repr(installed_version(HOME5)))
     check("update: installed the rules, hooks and scripts",
@@ -662,6 +821,39 @@ try:
     code, out, err = update(HOME5, BASE2)
     check("update: installs version 8", code == 0
           and installed_version(HOME5) == 8, out + err)
+
+    pnopu = os.path.join(T, "py-none-update")
+    pnopu_bin = os.path.join(pnopu, "bin")
+    os.makedirs(pnopu_bin)
+    urecorded = os.path.join(pnopu, "called")
+    write(os.path.join(pnopu_bin, "python3"),
+          "#!/bin/sh\n: >" + shlex.quote(urecorded) + "\nexit 0\n")
+    os.chmod(os.path.join(pnopu_bin, "python3"), 0o755)
+    fake_xcode_select(os.path.join(pnopu, "xcode-select"))
+    before_pnopu = tree_hashes(os.path.join(HOME5, ".claude", "guardrails"))
+    code, out, err = update(HOME5, BASE2, env={
+        "GUARDRAILS_PYTHON_CANDIDATES": " ".join([
+            os.path.join(pnopu, "missing1"),
+            os.path.join(pnopu, "missing2")]),
+        "GUARDRAILS_XCODE_SELECT": os.path.join(pnopu, "xcode-select"),
+        "PATH": pnopu_bin + ":" + os.environ.get("PATH", ""),
+    })
+    check("update: no python is a clear failure",
+          code == 1
+          and "no python3 on this Mac; nothing installed" in out
+          and not os.path.exists(urecorded)
+          and tree_hashes(os.path.join(HOME5, ".claude", "guardrails"))
+          == before_pnopu, repr(out + err))
+
+    pbad = os.path.join(T, "py-bad")
+    home_pbad = os.path.join(T, "home-py-bad")
+    os.makedirs(os.path.join(home_pbad, ".claude", "guardrails"))
+    write(pinned(home_pbad), read(TESTPUB))
+    code, out, err = update(home_pbad, BASE2, env={
+        "GUARDRAILS_PYTHON_CANDIDATES": os.path.join(pbad, "it's", "python3"),
+    })
+    check("update: a bad candidate is refused",
+          code == 1 and "bad python candidate" in out, repr(out + err))
 
     # manifest edited after signing
     BASE3 = copy_kit(os.path.join(T, "base3"))

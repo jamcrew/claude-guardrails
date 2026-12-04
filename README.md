@@ -32,6 +32,13 @@ It also writes an executable launcher named exactly `JamCrew Guardrails` in
 runs that launcher, so macOS names the background item "JamCrew Guardrails"
 instead of "sh".
 
+Every hook runs through a second launcher, `~/.claude/guardrails/python3`
+(0755), written on each install. It picks the first executable of
+`/usr/local/bin/python3` and `/opt/homebrew/bin/python3`, and otherwise the
+`python3` inside the folder `xcode-select -p` names. A Mac with none of them is
+a clear failure. It never runs a bare `python3` or `/usr/bin/python3`, so a
+newly installed Python is picked up without another install.
+
 The pinned key `~/.claude/guardrails/signing-public.pem` is written at first
 install (by the Mosyle script) and is never replaced by an update.
 

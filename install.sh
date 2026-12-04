@@ -28,13 +28,56 @@ HOME_DIR=${HOME:-}
 [ -f "$KIT/update.sh" ] || fail "missing $KIT/update.sh"
 [ -f "$KIT/install.sh" ] || fail "missing $KIT/install.sh"
 
+# The interpreter: the first candidate that is an executable file, then Apple's
+# python3 inside the folder xcode-select names. /usr/bin/python3 is either a
+# stub that opens Apple's installer or an end-of-life 3.9, so it is never run
+# directly.
+PY_CANDIDATES=${GUARDRAILS_PYTHON_CANDIDATES:-/usr/local/bin/python3 /opt/homebrew/bin/python3}
+XCODE_SELECT=${GUARDRAILS_XCODE_SELECT:-/usr/bin/xcode-select}
+PY=
+
+pick_python() {
+    set -f
+    for candidate in $PY_CANDIDATES; do
+        case "$candidate" in
+            ""|*[[:space:]]*|*\'*|*\"*)
+                set +f
+                fail "bad python candidate: $candidate"
+                ;;
+        esac
+    done
+    PY=
+    for candidate in $PY_CANDIDATES; do
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            PY=$candidate
+            break
+        fi
+    done
+    set +f
+    if [ -n "$PY" ]; then
+        return 0
+    fi
+    dev=
+    if dev=$("$XCODE_SELECT" -p 2>/dev/null) && [ -n "$dev" ] \
+            && [ -x "$dev/usr/bin/python3" ]; then
+        PY=$dev/usr/bin/python3
+        return 0
+    fi
+    return 1
+}
+
+# Pick before anything on disk changes: no interpreter means no install.
+if ! pick_python; then
+    fail "no python3 on this Mac; nothing installed"
+fi
+
 SETTINGS=$HOME_DIR/.claude/settings.json
 DEST=$HOME_DIR/.claude/guardrails
 PLIST=$HOME_DIR/Library/LaunchAgents/com.jamcrew.claude-guardrails.plist
 LOG=$DEST/update.log
 
 # Refuse a bad settings.json before anything on disk changes.
-python3 - "$SETTINGS" <<'PY' || exit 1
+"$PY" - "$SETTINGS" <<'PY' || exit 1
 import json
 import os
 import sys
@@ -96,8 +139,39 @@ exec /bin/sh "$HOME/.claude/guardrails/update.sh" "$@"
 LAUNCHER_EOF
 chmod 0755 "$LAUNCHER" || fail "cannot set mode 0755 on $LAUNCHER"
 
+# The hooks run through this launcher, so a newly installed python3 is picked
+# up without another install. The candidates and the xcode-select path are
+# baked in now, each as a single-quoted shell word.
+LAUNCHER_CANDIDATES=
+set -f
+for candidate in $PY_CANDIDATES; do
+    if [ -n "$LAUNCHER_CANDIDATES" ]; then
+        LAUNCHER_CANDIDATES="$LAUNCHER_CANDIDATES "
+    fi
+    LAUNCHER_CANDIDATES="$LAUNCHER_CANDIDATES'$candidate'"
+done
+set +f
+XCODE_WORD="'$XCODE_SELECT'"
+PY_LAUNCHER=$DEST/python3
+cat > "$PY_LAUNCHER" <<PY_LAUNCHER_EOF
+#!/bin/sh
+# python3 for the guardrails hooks: the newest real python3 on this Mac.
+for candidate in $LAUNCHER_CANDIDATES; do
+    if [ -f "\$candidate" ] && [ -x "\$candidate" ]; then
+        exec "\$candidate" "\$@"
+    fi
+done
+dev=\$($XCODE_WORD -p 2>/dev/null) || dev=
+if [ -n "\$dev" ] && [ -x "\$dev/usr/bin/python3" ]; then
+    exec "\$dev/usr/bin/python3" "\$@"
+fi
+printf 'guardrails: no python3 on this Mac\n' >&2
+exit 127
+PY_LAUNCHER_EOF
+chmod 0755 "$PY_LAUNCHER" || fail "cannot set mode 0755 on $PY_LAUNCHER"
+
 # Merge the four hook entries; every other key and hook is left alone.
-python3 - "$SETTINGS" <<'PY' || exit 1
+"$PY" - "$SETTINGS" <<'PY' || exit 1
 import json
 import os
 import sys
@@ -127,12 +201,18 @@ else:
 MARKERS = ("/.claude/guardrails/", "/.claude/bin/flash/")
 
 COMMANDS = {
-    "code-guard.py": 'python3 "$HOME/.claude/guardrails/hooks/code-guard.py"',
-    "bash-guard.py": 'python3 "$HOME/.claude/guardrails/hooks/bash-guard.py"',
+    "code-guard.py":
+        '"$HOME/.claude/guardrails/python3" '
+        '"$HOME/.claude/guardrails/hooks/code-guard.py"',
+    "bash-guard.py":
+        '"$HOME/.claude/guardrails/python3" '
+        '"$HOME/.claude/guardrails/hooks/bash-guard.py"',
     "subagent-start.py":
-        'python3 "$HOME/.claude/guardrails/hooks/subagent-start.py"',
+        '"$HOME/.claude/guardrails/python3" '
+        '"$HOME/.claude/guardrails/hooks/subagent-start.py"',
     "session-start.py":
-        'python3 "$HOME/.claude/guardrails/hooks/session-start.py"',
+        '"$HOME/.claude/guardrails/python3" '
+        '"$HOME/.claude/guardrails/hooks/session-start.py"',
 }
 WANTED = [
     ("PreToolUse", "Write|Edit|MultiEdit|NotebookEdit",
@@ -210,7 +290,7 @@ except Exception:
 PY
 
 # ~/.claude/CLAUDE.md imports the rules exactly once.
-python3 - "$HOME_DIR/.claude/CLAUDE.md" <<'PY' || exit 1
+"$PY" - "$HOME_DIR/.claude/CLAUDE.md" <<'PY' || exit 1
 import os
 import sys
 import tempfile
@@ -251,8 +331,8 @@ PY
 # Daily LaunchAgent, absolute paths expanded now. ProgramArguments holds only
 # the launcher, so the item appears in System Settings as "JamCrew Guardrails".
 mkdir -p "$HOME_DIR/Library/LaunchAgents" || fail "cannot create LaunchAgents"
-XML_LAUNCHER=$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$LAUNCHER") || fail "cannot escape path"
-XML_LOG=$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$LOG") || fail "cannot escape path"
+XML_LAUNCHER=$("$PY" -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$LAUNCHER") || fail "cannot escape path"
+XML_LOG=$("$PY" -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$LOG") || fail "cannot escape path"
 
 cat > "$PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -285,7 +365,7 @@ if [ "${GUARDRAILS_NO_LAUNCHCTL:-}" != "1" ]; then
     fi
 fi
 
-VERSION=$(python3 - "$DEST/manifest.json" <<'PY'
+VERSION=$("$PY" - "$DEST/manifest.json" <<'PY'
 import json
 import sys
 

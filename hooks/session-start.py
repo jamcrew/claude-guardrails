@@ -44,7 +44,7 @@ def spawn_report():
                           "usage-report.py")
     try:
         subprocess.Popen(
-            ["python3", script],
+            [sys.executable, script],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

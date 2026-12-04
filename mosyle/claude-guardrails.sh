@@ -322,6 +322,54 @@ if [ ! -f "$PINNED" ]; then
     exit 1
 fi
 
+# The same rule as install.sh: the first candidate that is an executable file,
+# then Apple's python3 inside the folder xcode-select names. Never a bare
+# python3, and never /usr/bin/python3 itself.
+PY_CANDIDATES=${GUARDRAILS_PYTHON_CANDIDATES:-/usr/local/bin/python3 /opt/homebrew/bin/python3}
+XCODE_SELECT=${GUARDRAILS_XCODE_SELECT:-/usr/bin/xcode-select}
+PY=
+
+pick_python() {
+    set -f
+    for candidate in $PY_CANDIDATES; do
+        case "$candidate" in
+            ""|*[[:space:]]*|*\'*|*\"*)
+                set +f
+                log "bad python candidate: $candidate; nothing installed"
+                exit 1
+                ;;
+        esac
+    done
+    PY=
+    for candidate in $PY_CANDIDATES; do
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            PY=$candidate
+            break
+        fi
+    done
+    set +f
+    if [ -n "$PY" ]; then
+        return 0
+    fi
+    dev=
+    if dev=$("$XCODE_SELECT" -p 2>/dev/null) && [ -n "$dev" ] \
+            && [ -x "$dev/usr/bin/python3" ]; then
+        PY=$dev/usr/bin/python3
+        return 0
+    fi
+    return 1
+}
+
+if ! pick_python; then
+    log "no python3 on this Mac; nothing installed"
+    exit 1
+fi
+PY_VERSION=$("$PY" -c 'import platform; print(platform.python_version())') || {
+    log "cannot run $PY; nothing installed"
+    exit 1
+}
+log "python: $PY $PY_VERSION"
+
 if [ -z "$BASE" ]; then
     SHA_URL=${GUARDRAILS_SHA_URL:-https://api.github.com/repos/jamcrew/claude-guardrails/commits/main}
     RAW_PREFIX=${GUARDRAILS_RAW_PREFIX:-https://raw.githubusercontent.com/jamcrew/claude-guardrails}
@@ -404,7 +452,7 @@ if ! openssl dgst -sha256 -verify "$PINNED" \
     exit 1
 fi
 
-if ! python3 - "$TMP/manifest.json" >"$TMP/version" 2>/dev/null <<'PY'
+if ! "$PY" - "$TMP/manifest.json" >"$TMP/version" 2>/dev/null <<'PY'
 import json
 import sys
 
@@ -429,7 +477,7 @@ NEW_VERSION=$(cat "$TMP/version")
 
 OLD_VERSION=0
 if [ -f "$INSTALLED/manifest.json" ]; then
-    OLD_VERSION=$(python3 - "$INSTALLED/manifest.json" <<'PY'
+    OLD_VERSION=$("$PY" - "$INSTALLED/manifest.json" <<'PY'
 import json
 import sys
 
@@ -451,7 +499,7 @@ if [ "$NEW_VERSION" -le "$OLD_VERSION" ]; then
 fi
 
 # Refuse unsafe paths before fetching anything.
-if ! python3 - "$TMP/manifest.json" >"$TMP/files.list" 2>"$TMP/files.err" <<'PY'
+if ! "$PY" - "$TMP/manifest.json" >"$TMP/files.list" 2>"$TMP/files.err" <<'PY'
 import json
 import sys
 

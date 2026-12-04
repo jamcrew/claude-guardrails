@@ -2,12 +2,12 @@
   "files": {
     "hooks/bash-guard.py": "6f9b696ee375f24bb45bc63c991337a8d2c4a9fb1aff27ca6384929cd584b132",
     "hooks/code-guard.py": "3c2a954c2693e43ffdb89efda3b08ed9974d0425ba4de1150e907ba572fc8d5d",
-    "hooks/session-start.py": "4ad83a2504e06ebaa719e31a897f2adc2618bbc52f50ba6b8b8e6997dc8439b3",
+    "hooks/session-start.py": "3485ea9471712f2b7d9513acb52775caf3e481c53a016bda4a8abcfb026d1e32",
     "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
-    "install.sh": "312a97b3df21582bc6b0d7e0463022d2c296a0c3acabb4cb5d5b5122356bd6aa",
+    "install.sh": "17f5551e1fb07442b31a9ce34263be851b025f70b2616a48421deb11c2d9144c",
     "rules/RULES.md": "cd7789b5b53288f7554f1fae98f59563e5fd0893b16980495705fc8e0333bf60",
-    "update.sh": "0befa1424b3ce2a5868a61edef1af30fb75f2c8f269ca214247d61b631361ae4"
+    "update.sh": "1c305090aec3e9a3a3153c64ea4941d9adb388e1a306ce7d35b5a28b2c643f46"
   },
-  "version": 4
+  "version": 5
 }
