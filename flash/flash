@@ -151,8 +151,51 @@ def flash_env(d):
     return env
 
 
+def process_table():
+    """One snapshot of the process table: pid -> (ppid, lstart text)."""
+    r = subprocess.run(["ps", "-axo", "pid=,ppid=,lstart="],
+                       capture_output=True, text=True)
+    table = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) != 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        table[pid] = (ppid, parts[2])
+    return table
+
+
+def track_descendants(table, root, root_start, tracked):
+    """Add every process reachable from the live root or a tracked pid."""
+    changed = True
+    while changed:
+        changed = False
+        for pid, (ppid, lstart) in table.items():
+            if pid == root or pid in tracked:
+                continue
+            if ppid == root:
+                parent = table.get(root)
+                if parent is None or parent[1] != root_start:
+                    continue
+            elif ppid in tracked:
+                parent = table.get(ppid)
+                if parent is None or parent[1] != tracked[ppid]:
+                    continue
+            else:
+                continue
+            tracked[pid] = lstart
+            changed = True
+
+
 def run_limited(argv, cwd, env, minutes, log_path):
-    """Run argv in its own process group; kill the whole group at the time limit."""
+    """Run argv in its own process group; kill every descendant it leaves behind."""
+    if (len(argv) > 1 and argv[0] == OPENCODE and argv[1] == "run"
+            and "--standalone" not in argv):
+        die("refusing to run opencode without --standalone: it would attach "
+            "to the owner's own service")
     started = time.time()
     timed_out = False
     # opencode takes its project folder from PWD, not from the process's real
@@ -160,25 +203,78 @@ def run_limited(argv, cwd, env, minutes, log_path):
     env = dict(env)
     env["PWD"] = str(cwd)
     env.pop("OLDPWD", None)
+    tracked = {}
+    root_start = None
     with open(log_path, "wb") as log:
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
-        try:
-            p.wait(timeout=minutes * 60)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        # Whether it finished or not, nothing it started may outlive it.
-        for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
-            try:
-                os.killpg(p.pid, sig)
-            except (ProcessLookupError, PermissionError):
+        deadline = started + minutes * 60
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                timed_out = True
                 break
             try:
-                p.wait(timeout=grace)
+                p.wait(timeout=min(2, remaining))
             except subprocess.TimeoutExpired:
-                continue
+                pass
+            else:
+                break
+            table = process_table()
+            if root_start is None and p.pid in table:
+                root_start = table[p.pid][1]
+            track_descendants(table, p.pid, root_start, tracked)
+        # One last snapshot right when the loop ends, before any kill.
+        table = process_table()
+        if timed_out and root_start is None and p.pid in table:
+            root_start = table[p.pid][1]
+        track_descendants(table, p.pid, root_start, tracked)
+        if timed_out:
+            # The group gets its usual chance to stop; detached descendants
+            # are left for the sweep below.
+            for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(p.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    break
+                try:
+                    p.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    continue
+                time.sleep(0.2)
+        killed = set()
+        for _ in range(5):
+            table = process_table()
+            track_descendants(table, p.pid, root_start, tracked)
+            targets = []
+            for pid, lstart in tracked.items():
+                if pid in (0, 1, os.getpid()):
+                    continue
+                info = table.get(pid)
+                if info is None or info[1] != lstart:
+                    continue
+                targets.append(pid)
+            if not targets:
+                break
+            for pid in targets:
+                try:
+                    os.kill(pid, signal.SIGSTOP)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for pid in targets:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                else:
+                    killed.add(pid)
             time.sleep(0.2)
-    return p.returncode, timed_out, time.time() - started
+        table = process_table()
+        survivors = sorted(
+            pid for pid, lstart in tracked.items()
+            if pid not in (0, 1, os.getpid())
+            and pid in table and table[pid][1] == lstart)
+    return p.returncode, timed_out, time.time() - started, len(killed), survivors
 
 
 def allowed_files(brief_text):
@@ -409,7 +505,7 @@ def cmd_selfcheck(a):
                 "a section titled 'Who this is', else OWNER-NOTES-ABSENT."
             )
             log = d / "probe.log"
-            code, timed_out, secs = run_limited(
+            code, timed_out, secs, _swept, _survivors = run_limited(
                 [OPENCODE, "run", "--standalone", "--archived", "--auto", "-m", MODEL, prompt],
                 repo, env, 3, log)
             out = ANSI.sub("", log.read_text(errors="replace"))
@@ -440,7 +536,7 @@ def cmd_new(a):
     dirty = git(["status", "--porcelain"], top).stdout.strip()
     d.mkdir(parents=True)
     clone = d / "repo"
-    git(["clone", "--quiet", top, str(clone)], d)
+    git(["clone", "--quiet", "--no-hardlinks", top, str(clone)], d)
     git(["checkout", "--quiet", "-B", f"flash/{a.task}", base], clone)
     git(["remote", "remove", "origin"], clone)
     if git(["remote"], clone).stdout.strip():
@@ -456,7 +552,8 @@ def cmd_new(a):
 
     if not a.no_install:
         if (clone / "pnpm-lock.yaml").exists():
-            cmd = ["pnpm", "install", "--frozen-lockfile", "--prefer-offline"]
+            cmd = ["pnpm", "install", "--frozen-lockfile", "--prefer-offline",
+                   "--config.package-import-method=clone-or-copy"]
         elif (clone / "package-lock.json").exists():
             cmd = ["npm", "ci", "--prefer-offline"]
         elif (clone / "yarn.lock").exists():
@@ -475,6 +572,17 @@ def cmd_new(a):
     print(f"base   {base[:10]} ({a.ref}) of {top}")
     if dirty:
         print(f"NOTE   the real checkout has {len(dirty.splitlines())} uncommitted change(s); they are not in the clone")
+
+
+def cmd_try(a):
+    """Tests only: run one argv through run_limited and print its exit code."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=WORK, prefix=".try-") as tmp:
+        d = Path(tmp)
+        code, _timed_out, _secs, _swept, _survivors = run_limited(
+            [a.program, *a.args], Path.cwd(), flash_env(d), 1, d / "try.log")
+    print(code)
+    sys.exit(code)
 
 
 def cmd_run(a):
@@ -547,7 +655,7 @@ def _run_round(a, d):
         minutes = float(test_seconds) / 60
     print(f"round {n} of {MAX_ROUNDS} for {a.task}: Flash has {a.minutes} minutes", flush=True)
     started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    code, timed_out, secs = run_limited(
+    code, timed_out, secs, swept, survivors = run_limited(
         [OPENCODE, "run", "--standalone", "--archived", "--auto", "-m", a.model, prompt],
         clone, flash_env(d), minutes, log)
 
@@ -625,6 +733,10 @@ def _run_round(a, d):
         print(f"TIMED OUT after {a.minutes} minutes: the work is unfinished, whatever the log says")
     else:
         print(f"finished in {secs / 60:.1f} minutes, exit {code}")
+    if swept > 0:
+        print(f"swept {swept} leftover process(es)")
+    if survivors:
+        print("STILL ALIVE after the sweep: " + " ".join(str(pid) for pid in survivors))
     print(f"log    {log}")
     print(f"patch  {patch_path}  ({len(patch)} bytes)")
     print(stat if stat else "NO CHANGES in the clone")
@@ -651,6 +763,8 @@ def _run_round(a, d):
         "started": started,
         "seconds": int(round(secs)),
         "minutes_allowed": a.minutes,
+        "swept": swept,
+        "survivors": survivors,
         "model": a.model,
         "research": research,
         "exit": None if timed_out else code,
@@ -792,6 +906,11 @@ def main():
     s.set_defaults(fn=cmd_apply)
 
     sub.add_parser("list").set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("_try")
+    s.add_argument("program")
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_try)
 
     s = sub.add_parser("show")
     s.add_argument("task")

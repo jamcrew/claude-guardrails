@@ -6,6 +6,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 exec python3 - <<'PY'
+import importlib.machinery
 import json
 import os
 import re
@@ -544,6 +545,166 @@ pc = read(pc_path) if os.path.exists(pc_path) else ""
 check("config: project instruction lookup is off",
       rc == 2 and pc == "1",
       f"exit {rc}\nvalue: {pc!r}\nstdout:\n{out}\nstderr:\n{err}")
+
+# --------------------------------------------------- clone and process sweep
+
+def object_files(repo):
+    """Every regular file under a repo's .git/objects."""
+    root = os.path.join(repo, ".git", "objects")
+    out = []
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(dirpath, name)
+            if os.path.isfile(path):
+                out.append(path)
+    return out
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+# The sweep's pure logic: a pid is a parent only while the table still shows
+# the start time recorded for it.
+flash_helper = importlib.machinery.SourceFileLoader(
+    "flash_helper", HELPER).load_module()
+
+table = {100: (1, "A"), 200: (100, "B")}
+tracked = {}
+flash_helper.track_descendants(table, 100, "A", tracked)
+check("sweep: a child of the live root is tracked",
+      tracked == {200: "B"}, repr(tracked))
+
+table = {100: (1, "Z"), 200: (100, "B")}
+tracked = {}
+flash_helper.track_descendants(table, 100, "A", tracked)
+check("sweep: a reused root pid adopts nothing",
+      tracked == {}, repr(tracked))
+
+table = {500: (1, "Z"), 600: (500, "C")}
+tracked = {500: "A"}
+flash_helper.track_descendants(table, 100, None, tracked)
+check("sweep: a reused tracked pid adopts nothing",
+      tracked == {500: "A"}, repr(tracked))
+
+table = {500: (100, "A"), 600: (500, "C")}
+tracked = {500: "A"}
+flash_helper.track_descendants(table, 100, None, tracked)
+check("sweep: a live tracked pid adopts its child",
+      tracked == {500: "A", 600: "C"}, repr(tracked))
+
+table = {100: (1, "A"), 200: (100, "B"), 300: (200, "C")}
+tracked = {}
+flash_helper.track_descendants(table, 100, "A", tracked)
+check("sweep: a grandchild is reached in one call",
+      tracked == {200: "B", 300: "C"}, repr(tracked))
+
+
+task = make_task("k1", FULL)
+clone = os.path.join(work_dir(task, "k1"), "repo")
+clone_objects = object_files(clone)
+links = [os.stat(path).st_nlink for path in clone_objects]
+check("clone: no object file is shared with the real repo",
+      bool(clone_objects) and all(n == 1 for n in links),
+      f"objects: {len(clone_objects)}\nlink counts: {sorted(set(links))}")
+
+task = make_task("k2", FULL)
+clone = os.path.join(work_dir(task, "k2"), "repo")
+real_objects = object_files(task["repo"])
+clone_objects = object_files(clone)
+real_inodes = set(os.stat(path).st_ino for path in real_objects)
+clone_inodes = set(os.stat(path).st_ino for path in clone_objects)
+shared = sorted(real_inodes & clone_inodes)
+check("clone: the real repo's objects are untouched by the clone",
+      bool(real_objects) and bool(clone_objects) and not shared,
+      f"real objects: {len(real_objects)}\nclone objects: {len(clone_objects)}\n"
+      f"shared inodes: {shared}")
+
+# The session leader stays alive past the first 2 second snapshot, so the
+# helper can see the chain before the grandchild is left detached.
+GC_CODE = "\n".join([
+    "import os, time",
+    "pid = os.fork()",
+    "if pid == 0:",
+    "    os.setsid()",
+    "    pid2 = os.fork()",
+    "    if pid2 == 0:",
+    '        with open("gc.pid", "w") as f:',
+    "            f.write(str(os.getpid()))",
+    "        time.sleep(300)",
+    "    else:",
+    "        time.sleep(300)",
+    "else:",
+    "    time.sleep(300)",
+]) + "\n"
+
+task = make_task("sw1", FULL)
+rc, out, err = flash(
+    task, ["sw1", task["brief"]],
+    {"STUB_ACTION": "python3 -c '" + GC_CODE + "' &\nsleep 3\n",
+     "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+clone = os.path.join(work_dir(task, "sw1"), "repo")
+gc_path = os.path.join(clone, "gc.pid")
+gc_pid = int(read(gc_path).strip()) if os.path.exists(gc_path) else None
+gc_alive = pid_alive(gc_pid) if gc_pid is not None else True
+swept_match = re.search(r"swept (\d+)", out)
+rec = record(task, "sw1")
+# gc.pid is not in the brief's file list, so this round exits 2 on purpose.
+check("sweep: a detached grandchild is killed",
+      gc_pid is not None and not gc_alive
+      and swept_match is not None and int(swept_match.group(1)) >= 1
+      and rec.get("swept", 0) >= 1 and rec.get("survivors") == []
+      and rc == 2,
+      f"exit {rc}\npid: {gc_pid}, alive: {gc_alive}\nrecord: {rec}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("sw2", FULL)
+rc, out, err = flash(
+    task, ["sw2", task["brief"]],
+    {"STUB_ACTION": "sleep 300 & echo $! > bg.pid\nsleep 3\n",
+     "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+clone = os.path.join(work_dir(task, "sw2"), "repo")
+bg_path = os.path.join(clone, "bg.pid")
+bg_pid = int(read(bg_path).strip()) if os.path.exists(bg_path) else None
+bg_alive = pid_alive(bg_pid) if bg_pid is not None else True
+swept_match = re.search(r"swept (\d+)", out)
+rec = record(task, "sw2")
+# bg.pid is not in the brief's file list, so this round exits 2 on purpose.
+check("sweep: a plain background job is killed",
+      bg_pid is not None and not bg_alive
+      and swept_match is not None and int(swept_match.group(1)) >= 1
+      and rec.get("swept", 0) >= 1 and rec.get("survivors") == []
+      and rc == 2,
+      f"exit {rc}\npid: {bg_pid}, alive: {bg_alive}\nrecord: {rec}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("sw3", FULL)
+rc, out, err = flash(task, ["sw3", task["brief"]],
+                     {"STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+rec = record(task, "sw3")
+check("sweep: nothing to sweep prints nothing",
+      rc == 0 and "swept" not in out
+      and rec.get("swept") == 0 and rec.get("survivors") == [],
+      f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("sa1", FULL)
+env = dict(task["env"])
+env["FLASH_OPENCODE"] = STUB
+rc_bad, out_bad, err_bad = run(
+    [PY, HELPER, "_try", STUB, "run", "hello"], task["base"], env)
+rc_ok, out_ok, err_ok = run(
+    [PY, HELPER, "_try", STUB, "run", "--standalone", "hello"], task["base"], env)
+check("standalone: opencode run without --standalone is refused",
+      rc_bad != 0 and "refusing to run opencode without --standalone" in err_bad
+      and rc_ok == 0,
+      f"refused exit {rc_bad}\nstderr:\n{err_bad}\n"
+      f"standalone exit {rc_ok}\nstdout:\n{out_ok}\nstderr:\n{err_ok}")
 
 # --------------------------------------------------------------- selfcheck
 rc, out, err = run([PY, HELPER, "selfcheck"], T,
