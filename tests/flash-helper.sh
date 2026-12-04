@@ -6,11 +6,14 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 exec python3 - <<'PY'
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.getcwd()
 PY = sys.executable
@@ -106,15 +109,26 @@ def flash(task, args, extra_env=None):
     return run([PY, HELPER, "run", *args], task["base"], env)
 
 
+def work_dir(task, name):
+    return os.path.join(task["env"]["FLASH_WORK"], name)
+
+
+def record(task, name, n=1):
+    path = os.path.join(work_dir(task, name), "round-%d.json" % n)
+    return json.loads(read(path)) if os.path.exists(path) else {}
+
+
 NO_SECTIONS = "# Q\n\nWhat is in a.txt?\n"
 
 task = make_task("r1", NO_SECTIONS)
-rc, out, err = flash(task, ["--research", "r1", task["brief"]])
+rc, out, err = flash(task, ["--research", "r1", task["brief"]],
+                     {"STUB_SAYS": "RESEARCH REPORT\nANSWER: forty-two\n"})
 check("research: a brief with no sections runs", rc == 0,
       f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
 
 task = make_task("r2", NO_SECTIONS)
-rc, out, err = flash(task, ["--research", "r2", task["brief"]])
+rc, out, err = flash(task, ["--research", "r2", task["brief"]],
+                     {"STUB_SAYS": "RESEARCH REPORT\nANSWER: forty-two\n"})
 prompt = read(task["prompt"]) if os.path.exists(task["prompt"]) else ""
 first = read(RESEARCH_RULES).splitlines()[0]
 check("research: the research rules are sent",
@@ -133,17 +147,34 @@ check("research: the report block is printed",
 task = make_task("r4", NO_SECTIONS)
 rc, out, err = flash(task, ["--research", "r4", task["brief"]],
                      {"STUB_ACTION": "printf '%s\\n' 'the answer is in the file' > RESEARCH.md"})
+rec = record(task, "r4")
 check("research: RESEARCH.md is printed when the log has no block",
-      rc == 0 and "RESEARCH.md follows" in out and "the answer is in the file" in out,
+      rc == 0 and "RESEARCH.md follows" in out and "the answer is in the file" in out
+      and rec.get("outcome") == "ok" and rec.get("report_found") is True,
+      f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("r7", NO_SECTIONS)
+rc, out, err = flash(task, ["--research", "r7", task["brief"]],
+                     {"STUB_ACTION": "printf '\\n' > RESEARCH.md"})
+rec = record(task, "r7")
+check("research: an empty RESEARCH.md is not a report",
+      rc == 3 and rec.get("outcome") == "no_report",
+      f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("r8", NO_SECTIONS)
+rc, out, err = flash(task, ["--research", "r8", task["brief"]])
+check("research: no file and no marker is a dead round",
+      rc == 4,
       f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
 
 task = make_task("r5", NO_SECTIONS)
 rc, out, err = flash(
     task, ["--research", "r5", task["brief"]],
     {"STUB_ACTION": "printf '%s\\n' 'the answer is in the file' > RESEARCH.md; "
-                    "printf '%s\\n' 'not allowed here' > other.txt"})
+                    "printf '%s\\n' 'not allowed here' > other.txt",
+     "STUB_SAYS": "RESEARCH REPORT\nANSWER: forty-two\n"})
 heading = "OUTSIDE THE BRIEF'S LIST"
-ok = rc == 0 and heading in out
+ok = rc == 2 and heading in out
 detail = f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}"
 if ok:
     section = out[out.index(heading):].split("\n\n", 1)[0]
@@ -182,7 +213,8 @@ check("code: only the missing section is named",
 
 FULL = PARTIAL + "\n## Gates\n\n- cat a.txt\n"
 task = make_task("c3", FULL)
-rc, out, err = flash(task, ["c3", task["brief"]])
+rc, out, err = flash(task, ["c3", task["brief"]],
+                     {"STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
 prompt = read(task["prompt"]) if os.path.exists(task["prompt"]) else ""
 first = read(RULES).splitlines()[0]
 check("code: a full brief sends the code rules",
@@ -191,6 +223,166 @@ check("code: a full brief sends the code rules",
       f"exit {rc}\nrules first line present: {first in prompt}\n"
       f"FLASH REPORT: {'FLASH REPORT' in prompt}\n"
       f"RESEARCH REPORT: {'RESEARCH REPORT' in prompt}\nstderr:\n{err}")
+
+def bg_env(task, **extra):
+    e = dict(os.environ)
+    e.pop("STUB_ACTION", None)
+    e.pop("STUB_SAYS", None)
+    e.update(task["env"])
+    e.update(extra)
+    return e
+
+
+def wait_for(path, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def start_run(task, name, seconds=5):
+    return subprocess.Popen(
+        [PY, HELPER, "run", name, task["brief"]], cwd=task["base"],
+        env=bg_env(task, STUB_ACTION="sleep %d" % seconds,
+                   STUB_SAYS="FLASH REPORT\nSTATUS: DONE\n"),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+# ------------------------------------------------------- the round record
+task = make_task("d1", FULL)
+rc, out, err = flash(task, ["d1", task["brief"]],
+                     {"STUB_ACTION": "printf '%s\\n' 'edited here' > a.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+rec = record(task, "d1")
+check("record: an ok round writes its record",
+      rc == 0 and rec.get("outcome") == "ok" and rec.get("status") == "DONE"
+      and rec.get("report_found") is True and rec.get("timed_out") is False
+      and rec.get("files") == ["a.txt"] and rec.get("research") is False,
+      f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("d2", FULL)
+rc, out, err = flash(task, ["d2", task["brief"]],
+                     {"STUB_ACTION": "printf '%s\\n' 'edited here' > a.txt; "
+                                     "printf '%s\\n' 'not listed' > other.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+rec = record(task, "d2")
+check("record: files outside the list exit 2",
+      rc == 2 and rec.get("outcome") == "outside"
+      and rec.get("outside") == ["other.txt"],
+      f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("d3", FULL)
+rc, out, err = flash(task, ["d3", task["brief"]],
+                     {"STUB_ACTION": "printf '%s\\n' 'edited here' > a.txt"})
+rec = record(task, "d3")
+check("record: a patch with no report exits 3",
+      rc == 3 and rec.get("outcome") == "no_report",
+      f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("d4", FULL)
+started = time.time()
+rc, out, err = flash(task, ["d4", task["brief"]],
+                     {"STUB_ACTION": "sleep 90", "FLASH_TEST_SECONDS": "2"})
+elapsed = time.time() - started
+rec = record(task, "d4")
+check("record: a timeout exits 3",
+      rc == 3 and rec.get("outcome") == "timed_out"
+      and rec.get("timed_out") is True and elapsed < 30,
+      f"exit {rc}, {elapsed:.1f}s\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+# ------------------------------------------------------------------ dead
+task = make_task("d5", FULL)
+rc, out, err = flash(task, ["d5", task["brief"]])
+work = work_dir(task, "d5")
+names = os.listdir(work)
+dead_logs = [x for x in names if x.startswith("dead-1-") and x.endswith(".log")]
+dead_records = [x for x in names if x.startswith("dead-1-") and x.endswith(".json")]
+check("dead: a round with no work and no report does not count",
+      rc == 4 and "did not count" in out
+      and not os.path.exists(os.path.join(work, "run-1.log"))
+      and not os.path.exists(os.path.join(work, "round-1.json"))
+      and len(dead_logs) == 1 and len(dead_records) == 1,
+      f"exit {rc}\nfiles: {names}\nstdout:\n{out}\nstderr:\n{err}")
+
+rc, out, err = flash(task, ["d5", task["brief"]],
+                     {"STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+check("dead: the next run reuses the round number",
+      rc == 0 and "round 1 of 3" in out
+      and os.path.exists(os.path.join(work, "round-1.json")),
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("d6", FULL)
+rc, out, err = flash(task, ["d6", task["brief"]], {"STUB_SAYS": "Rate limit exceeded\n"})
+check("dead: a rate limited log says so",
+      rc == 4 and "rate limited" in out,
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+# ------------------------------------------------------------------ lock
+task = make_task("l1", FULL)
+work = work_dir(task, "l1")
+first = start_run(task, "l1")
+lock_seen = wait_for(os.path.join(work, "run.lock"))
+rc, out, err = run([PY, HELPER, "run", "l1", task["brief"]], task["base"], task["env"])
+first.communicate(timeout=60)
+check("lock: a second run is refused while one is in progress",
+      lock_seen and rc != 0 and "already has a run in progress" in err,
+      f"lock seen: {lock_seen}\nexit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("l2", FULL)
+work = work_dir(task, "l2")
+stale = 999999
+try:
+    os.kill(stale, 0)
+    stale_alive = True
+except ProcessLookupError:
+    stale_alive = False
+except PermissionError:
+    stale_alive = True
+write(os.path.join(work, "run.lock"), "%d\n" % stale)
+rc, out, err = flash(task, ["l2", task["brief"]],
+                     {"STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+check("lock: a stale lock is taken over",
+      not stale_alive and rc == 0
+      and not os.path.exists(os.path.join(work, "run.lock")),
+      f"stale pid alive: {stale_alive}\nexit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("l3", FULL)
+work = work_dir(task, "l3")
+first = start_run(task, "l3")
+lock_seen = wait_for(os.path.join(work, "run.lock"))
+rc, out, err = run([PY, HELPER, "rm", "l3"], task["base"], task["env"])
+first.communicate(timeout=60)
+check("lock: rm is refused during a run",
+      lock_seen and rc != 0 and "has a run in progress" in err,
+      f"lock seen: {lock_seen}\nexit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+# ----------------------------------------------------------- list and show
+task = make_task("x1", FULL)
+rc, out, err = flash(task, ["x1", task["brief"]],
+                     {"STUB_ACTION": "printf '%s\\n' 'edited here' > a.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+rc, out, err = run([PY, HELPER, "list"], task["base"], task["env"])
+lines = [l for l in out.splitlines() if l.startswith("x1 ")]
+check("list: shows the last outcome",
+      rc == 0 and len(lines) == 1 and re.search(r"  r1 ok DONE \d+s$", lines[0]),
+      f"exit {rc}\nlist:\n{out}\nstderr:\n{err}")
+
+task = make_task("s1", FULL)
+rc, out, err = flash(task, ["s1", task["brief"]],
+                     {"STUB_ACTION": "printf '%s\\n' 'edited here' > a.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\nUNSURE: nothing\n"})
+rc, out, err = run([PY, HELPER, "show", "s1"], task["base"], task["env"])
+check("show: reprints the report",
+      rc == 0 and "outcome: ok" in out and "UNSURE: nothing" in out,
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("s2", FULL)
+rc, out, err = run([PY, HELPER, "show", "s2"], task["base"], task["env"])
+check("show: no round is refused",
+      rc != 0 and "no round to show" in err,
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
 
 shutil.rmtree(T, ignore_errors=True)
 

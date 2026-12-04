@@ -13,6 +13,7 @@ whole diff, applies it to the real checkout, runs the gates and commits.
   flash run   <task> <brief.md> --research  a research brief; writes only RESEARCH.md
   flash apply <task> [--round N]       put the patch on the real checkout
   flash list
+  flash show  <task> [--round N]       reprint one round's record and report
   flash rm    <task>
 
 The rules file (RULES.md) and the briefs live beside this script, outside every
@@ -174,6 +175,144 @@ def rounds_done(d):
     return len(list(d.glob("run-*.log")))
 
 
+def pid_alive(pid):
+    """Whether a process with this pid exists; a lock whose pid is dead is stale."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def live_lock(d):
+    """The pid in the task's run.lock, when that process is still alive."""
+    try:
+        held = (d / "run.lock").read_text().strip()
+    except FileNotFoundError:
+        return None
+    try:
+        pid = int(held)
+    except ValueError:
+        return None
+    return pid if pid_alive(pid) else None
+
+
+def take_lock(d, task):
+    """Create run.lock holding this process's pid; a live holder refuses the run."""
+    path = d / "run.lock"
+    mine = d / f".run-{os.getpid()}.lock"
+    # The pid goes in before the name is taken, so a lock is never seen empty.
+    mine.write_text(f"{os.getpid()}\n")
+    try:
+        while True:
+            try:
+                os.link(mine, path)
+                return path
+            except FileExistsError:
+                pid = live_lock(d)
+                if pid is not None:
+                    die(f"{task} already has a run in progress (pid {pid})")
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+    finally:
+        try:
+            mine.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def drop_lock(path):
+    """Remove our own run.lock; one held by another process is left alone."""
+    try:
+        held = path.read_text().strip()
+    except FileNotFoundError:
+        return
+    if held != str(os.getpid()):
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def report_marker(research):
+    return "RESEARCH REPORT" if research else "FLASH REPORT"
+
+
+def report_block(text, research):
+    at = text.rfind(report_marker(research))
+    return text[at:] if at != -1 else ""
+
+
+def report_status(block):
+    """The word after STATUS: on the first such line of a report block."""
+    for line in block.splitlines():
+        at = line.find("STATUS:")
+        if at != -1:
+            word = line[at + len("STATUS:"):].strip().split()
+            if word:
+                return word[0].upper()
+    return None
+
+
+def print_report(text, research, clone):
+    """The closing report section flash run prints; show reuses it."""
+    if research:
+        print("\n--- Flash's research report (a claim, not a result) ---")
+        at = text.rfind("RESEARCH REPORT")
+        if at != -1:
+            print(text[at:].strip()[:6000])
+        else:
+            report = clone / "RESEARCH.md"
+            if report.exists():
+                print("(no RESEARCH REPORT block in the log; RESEARCH.md follows)")
+                print(report.read_text(errors="replace").strip()[:6000])
+            else:
+                print("(no RESEARCH REPORT block; the last 40 lines of the log follow)")
+                print("\n".join(text.splitlines()[-40:]).strip()[:6000])
+    else:
+        print("\n--- Flash's report (a claim, not a result) ---")
+        at = text.rfind("FLASH REPORT")
+        tail = text[at:] if at != -1 else "\n".join(text.splitlines()[-40:])
+        if at == -1:
+            print("(no FLASH REPORT block; the last 40 lines of the log follow)")
+        print(tail.strip()[:6000])
+
+
+def round_records(d):
+    """Counted round records by round number, and the round numbers of dead ones."""
+    counted, dead = {}, []
+    for path in sorted(d.glob("round-*.json")):
+        m = re.fullmatch(r"round-(\d+)\.json", path.name)
+        if not m:
+            continue
+        try:
+            counted[int(m.group(1))] = json.loads(path.read_text())
+        except ValueError:
+            die(f"round record {path.name} is not readable JSON")
+    for path in sorted(d.glob("dead-*.json")):
+        m = re.fullmatch(r"dead-(\d+)-\d+\.json", path.name)
+        if m:
+            dead.append(int(m.group(1)))
+    return counted, dead
+
+
+def show_value(value):
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value) if value else "(none)"
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 # ---------------------------------------------------------------- commands
 
 def cmd_selfcheck(a):
@@ -286,6 +425,14 @@ def cmd_new(a):
 
 def cmd_run(a):
     d = task_dir(a.task)
+    lock = take_lock(d, a.task)
+    try:
+        _run_round(a, d)
+    finally:
+        drop_lock(lock)
+
+
+def _run_round(a, d):
     meta = load_meta(d)
     clone = d / "repo"
     n = rounds_done(d) + 1
@@ -332,10 +479,16 @@ def cmd_run(a):
         + brief.strip() + "\n"
     )
     log = d / f"run-{n}.log"
+    minutes = a.minutes
+    test_seconds = os.environ.get("FLASH_TEST_SECONDS")
+    if test_seconds:
+        # Tests only: the time limit in seconds, so a timeout can be tried without waiting minutes.
+        minutes = float(test_seconds) / 60
     print(f"round {n} of {MAX_ROUNDS} for {a.task}: Flash has {a.minutes} minutes", flush=True)
+    started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     code, timed_out, secs = run_limited(
         [OPENCODE, "run", "--standalone", "--archived", "--auto", "-m", a.model, prompt],
-        clone, flash_env(d), a.minutes, log)
+        clone, flash_env(d), minutes, log)
 
     git(["add", "-A"], clone)
     patch = git(["diff", "--cached", "--binary", meta["base"]], clone, binary=True).stdout
@@ -346,15 +499,13 @@ def cmd_run(a):
     stat = git(["diff", "--cached", "--stat", meta["base"]], clone).stdout.rstrip()
 
     text = ANSI.sub("", log.read_text(errors="replace"))
-    print()
-    print("=" * 72)
-    if timed_out:
-        print(f"TIMED OUT after {a.minutes} minutes: the work is unfinished, whatever the log says")
-    else:
-        print(f"finished in {secs / 60:.1f} minutes, exit {code}")
-    print(f"log    {log}")
-    print(f"patch  {patch_path}  ({len(patch)} bytes)")
-    print(stat if stat else "NO CHANGES in the clone")
+    block = report_block(text, research)
+    # A research round's report may be the file instead of a block in the log.
+    research_md = ""
+    if research and (clone / "RESEARCH.md").is_file():
+        research_md = (clone / "RESEARCH.md").read_text(errors="replace")
+    report_found = bool(block) or bool(research_md.strip())
+    status = report_status(block if block else research_md)
 
     # A path is allowed when it is listed word for word, or matches a listed
     # pattern with * or ?. Square brackets are literal: Next.js folders such
@@ -367,48 +518,90 @@ def cmd_run(a):
                 return True
         return False
 
-    outside = [n_[-1] for n_ in names if not listed(n_[-1])]
-    if outside:
-        print("\nOUTSIDE THE BRIEF'S LIST (rule 2 broken unless the report says BLOCKED):")
-        for f in outside:
-            print(f"  {f}")
-    removed = [n_[-1] for n_ in names if n_[0].startswith("D")]
-    if removed:
-        print("\nDELETED FILES:")
-        for f in removed:
-            print(f"  {f}")
+    outside = sorted(n_[-1] for n_ in names if not listed(n_[-1]))
+    removed = sorted(n_[-1] for n_ in names if n_[0].startswith("D"))
     hits, cur = [], ""
     for l in patch.decode(errors="replace").splitlines():
         if l.startswith("+++ "):
             cur = l[6:]
         elif l.startswith("+") and TELLS.search(l):
             hits.append(f"  {cur}: {l[1:].strip()[:140]}")
+
+    if not timed_out and not patch and not report_found:
+        outcome = "dead"
+    elif timed_out:
+        outcome = "timed_out"
+    elif not report_found:
+        outcome = "no_report"
+    elif outside:
+        outcome = "outside"
+    else:
+        outcome = "ok"
+    record_path = d / f"round-{n}.json"
+    if outcome == "dead":
+        stamp = int(time.time())
+        dead_log = d / f"dead-{n}-{stamp}.log"
+        log.rename(dead_log)
+        log = dead_log
+        record_path = d / f"dead-{n}-{stamp}.json"
+
+    print()
+    print("=" * 72)
+    if timed_out:
+        print(f"TIMED OUT after {a.minutes} minutes: the work is unfinished, whatever the log says")
+    else:
+        print(f"finished in {secs / 60:.1f} minutes, exit {code}")
+    print(f"log    {log}")
+    print(f"patch  {patch_path}  ({len(patch)} bytes)")
+    print(stat if stat else "NO CHANGES in the clone")
+
+    if outside:
+        print("\nOUTSIDE THE BRIEF'S LIST (rule 2 broken unless the report says BLOCKED):")
+        for f in outside:
+            print(f"  {f}")
+    if removed:
+        print("\nDELETED FILES:")
+        for f in removed:
+            print(f"  {f}")
     if hits:
         print("\nLOOK AT (added lines that often mean a weakened check):")
         print("\n".join(hits[:25]))
 
-    if research:
-        print("\n--- Flash's research report (a claim, not a result) ---")
-        at = text.rfind("RESEARCH REPORT")
-        if at != -1:
-            print(text[at:].strip()[:6000])
-        else:
-            report = clone / "RESEARCH.md"
-            if report.exists():
-                print("(no RESEARCH REPORT block in the log; RESEARCH.md follows)")
-                print(report.read_text(errors="replace").strip()[:6000])
-            else:
-                print("(no RESEARCH REPORT block; the last 40 lines of the log follow)")
-                print("\n".join(text.splitlines()[-40:]).strip()[:6000])
-    else:
-        print("\n--- Flash's report (a claim, not a result) ---")
-        at = text.rfind("FLASH REPORT")
-        tail = text[at:] if at != -1 else "\n".join(text.splitlines()[-40:])
-        if at == -1:
-            print("(no FLASH REPORT block; the last 40 lines of the log follow)")
-        print(tail.strip()[:6000])
+    print_report(text, research, clone)
+
+    record = {
+        "round": n,
+        "started": started,
+        "seconds": int(round(secs)),
+        "minutes_allowed": a.minutes,
+        "model": a.model,
+        "research": research,
+        "exit": None if timed_out else code,
+        "timed_out": timed_out,
+        "patch_bytes": len(patch),
+        "files": sorted(n_[-1] for n_ in names),
+        "outside": outside,
+        "deleted": removed,
+        "tells": len(hits),
+        "report_found": report_found,
+        "status": status,
+        "outcome": outcome,
+    }
+    record_path.write_text(json.dumps(record, indent=1) + "\n")
+
+    if outcome == "dead":
+        for path in (patch_path, d / f"brief-{n}.md"):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        print("\nthis round did not count: the model left no work and no report")
+        if "Rate limit" in text or "rate limit" in text:
+            print("it looks rate limited: wait, then run it again")
+        sys.exit(4)
     if n == MAX_ROUNDS:
         print("\nThat was the last fix round. If this is not right, the task goes to Opus.")
+    sys.exit({"ok": 0, "outside": 2, "timed_out": 3, "no_report": 3}[outcome])
 
 
 def cmd_apply(a):
@@ -444,13 +637,45 @@ def cmd_list(a):
         if (d / "meta.json").exists():
             m = load_meta(d)
             print(f"{m['task']:<32} rounds {rounds_done(d)}/{MAX_ROUNDS}  base {m['base'][:10]}  "
-                  f"{m['created']}  {Path(m['repo']).name}")
+                  f"{m['created']}  {Path(m['repo']).name}" + last_outcome(d))
+
+
+def last_outcome(d):
+    """The tail flash list adds: the newest round's outcome, or dead."""
+    counted, dead = round_records(d)
+    newest = max([*counted, *dead], default=None)
+    if newest is None:
+        return ""
+    if newest not in counted:
+        return "  dead"
+    rec = counted[newest]
+    status = f" {rec['status']}" if rec.get("status") else ""
+    return f"  r{rec['round']} {rec['outcome']}{status} {rec['seconds']}s"
+
+
+def cmd_show(a):
+    d = task_dir(a.task)
+    counted, _ = round_records(d)
+    if not counted:
+        die(f"no round to show for {a.task}")
+    n = a.round if a.round is not None else max(counted)
+    rec = counted.get(n)
+    if rec is None:
+        die(f"no round to show for {a.task}")
+    for key, value in rec.items():
+        print(f"{key}: {show_value(value)}")
+    log = d / f"run-{rec['round']}.log"
+    text = ANSI.sub("", log.read_text(errors="replace")) if log.exists() else ""
+    print_report(text, rec["research"], d / "repo")
 
 
 def cmd_rm(a):
     d = task_dir(a.task, must_exist=False)
     if not d.exists():
         die(f"no such task: {a.task}")
+    pid = live_lock(d)
+    if pid is not None:
+        die(f"{a.task} has a run in progress (pid {pid}); stop it first")
     if WORK.resolve() not in d.resolve().parents:
         die("refusing to remove a folder outside the work area")
     shutil.rmtree(d)
@@ -489,6 +714,11 @@ def main():
     s.set_defaults(fn=cmd_apply)
 
     sub.add_parser("list").set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("show")
+    s.add_argument("task")
+    s.add_argument("--round", type=int)
+    s.set_defaults(fn=cmd_show)
 
     s = sub.add_parser("rm")
     s.add_argument("task")
