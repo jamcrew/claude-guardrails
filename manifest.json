@@ -4,7 +4,7 @@
     "flash/RULES.md": "09052fcd4d3f5055bcc448e635e1ba77d7e415cfd46bbc27846c7d8e024215aa",
     "flash/briefs/RESEARCH-TEMPLATE.md": "d129579ae60b6b65466ebb44101cc15f4f644528ca0f6244fe79b0ec3030f631",
     "flash/briefs/TEMPLATE.md": "582dc743c729679dcd8a016ab0fa1eee5e2268a96b43005b55ff1c21d471c85f",
-    "flash/flash": "9419681f934a80f8547fd936cb61d01dfa93a4ea46cea052554c08a24cf3f8c6",
+    "flash/flash": "f2a46fa316703803580507c8cb1b7a7ab473e6f71ced0222d99a9bef1c07858d",
     "hooks/bash-guard.py": "6f9b696ee375f24bb45bc63c991337a8d2c4a9fb1aff27ca6384929cd584b132",
     "hooks/code-guard.py": "3c2a954c2693e43ffdb89efda3b08ed9974d0425ba4de1150e907ba572fc8d5d",
     "hooks/session-start.py": "3485ea9471712f2b7d9513acb52775caf3e481c53a016bda4a8abcfb026d1e32",
@@ -14,5 +14,5 @@
     "rules/RULES.md": "af9414f887248f49aeb9aae4af837187d13dd9901f47f4049170a96ceb210e34",
     "update.sh": "e783cff723d21a57f35797f584bcfb6f848866b9ec3dbc90b10896ade8a5b425"
   },
-  "version": 9
+  "version": 10
 }
