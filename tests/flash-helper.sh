@@ -76,7 +76,7 @@ exit 0
 os.chmod(STUB, 0o755)
 
 
-def make_task(name, brief_text):
+def make_task(name, brief_text, files=None):
     """A temp git repo with one commit, a brief, and a task made from it."""
     base = os.path.join(T, "case-" + name)
     repo = os.path.join(base, "repo")
@@ -85,7 +85,9 @@ def make_task(name, brief_text):
     os.makedirs(work)
     git(["init", "-q"], repo)
     write(os.path.join(repo, "a.txt"), "hello\n")
-    git(["add", "a.txt"], repo)
+    for rel, text in (files or {}).items():
+        write(os.path.join(repo, rel), text)
+    git(["add", "-A"], repo)
     git(["-c", "user.name=t", "-c", "user.email=t@example.invalid",
          "commit", "-q", "-m", "one"], repo)
     brief = os.path.join(base, "brief.md")
@@ -383,6 +385,125 @@ rc, out, err = run([PY, HELPER, "show", "s2"], task["base"], task["env"])
 check("show: no round is refused",
       rc != 0 and "no round to show" in err,
       f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+# ------------------------------------------- files allowed across rounds
+ROUND1 = ("# Q\n\nEdit a.\n\n## Files you may change\n\n- `a.txt`\n\n"
+          "## Tests\n\n- none\n\n## Gates\n\n- none\n")
+ROUND2 = ("# Q\n\nEdit b.\n\n## Files you may change\n\n- `b.txt`\n\n"
+          "## Tests\n\n- none\n\n## Gates\n\n- none\n")
+
+
+def round_one(task, name):
+    """The first round of a two round case; a failure here breaks the case."""
+    rc, out, err = flash(task, [name, task["brief"]],
+                         {"STUB_ACTION": "printf '%s\\n' 'edited here' > a.txt",
+                          "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+    if rc != 0:
+        raise SystemExit(f"round 1 of {name} failed\nexit {rc}\n{out}\n{err}")
+
+
+task = make_task("u1", ROUND1)
+write(os.path.join(task["base"], "brief-2.md"), ROUND2)
+round_one(task, "u1")
+rc, out, err = flash(task, ["u1", os.path.join(task["base"], "brief-2.md")],
+                     {"STUB_ACTION": "printf '%s\\n' 'edited here' > b.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+check("allow: a file from round 1 stays allowed in round 2",
+      rc == 0 and "OUTSIDE THE BRIEF'S LIST" not in out,
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("u2", ROUND1)
+write(os.path.join(task["base"], "brief-2.md"), ROUND2)
+round_one(task, "u2")
+rc, out, err = flash(task, ["u2", os.path.join(task["base"], "brief-2.md")],
+                     {"STUB_ACTION": "printf '%s\\n' 'edited here' > b.txt; "
+                                     "printf '%s\\n' 'edited here' > c.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+heading = "OUTSIDE THE BRIEF'S LIST"
+ok = rc == 2 and heading in out
+detail = f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}"
+if ok:
+    section = out[out.index(heading):].split("\n\n", 1)[0]
+    ok = "  c.txt" in section and "  a.txt" not in section and "  b.txt" not in section
+    detail += f"\nsection:\n{section}"
+else:
+    detail += "\nthe outside list was not printed"
+check("allow: a file in no brief is still flagged in round 2", ok, detail)
+
+# --------------------------------------------------- tests removed or changed
+TESTY = ("# Q\n\nRemove a test.\n\n## Files you may change\n\n- `t_test.py`\n\n"
+         "## Tests\n\n- none\n\n## Gates\n\n- none\n")
+task = make_task("t1", TESTY,
+                 {"t_test.py": "def test_adds():\n    assert add(1, 2) == 3\n"})
+rc, out, err = flash(task, ["t1", task["brief"]],
+                     {"STUB_ACTION": "printf '%s\\n' 'gone' > t_test.py",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+rec = record(task, "t1")
+ok = rc == 0 and "TESTS REMOVED OR CHANGED" in out and rec.get("test_changes") == 2
+detail = f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}"
+if ok:
+    section = out[out.index("TESTS REMOVED OR CHANGED"):].split(
+        "--- Flash's report", 1)[0]
+    ok = ("  t_test.py: def test_adds():" in section
+          and "  t_test.py: assert add(1, 2) == 3" in section)
+    detail += f"\nsection:\n{section}"
+check("tests changed: a removed test is listed", ok, detail)
+
+task = make_task("t2", FULL)
+rc, out, err = flash(task, ["t2", task["brief"]],
+                     {"STUB_ACTION": "printf '%s\\n' 'one more line' >> a.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+rec = record(task, "t2")
+check("tests changed: a clean patch prints no section",
+      rc == 0 and "TESTS REMOVED OR CHANGED" not in out
+      and rec.get("test_changes") == 0,
+      f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
+
+# ------------------------------------------------------------- the filter
+ENV_BRIEF = ("# Q\n\nLook at the environment.\n\n## Files you may change\n\n"
+             "- `env.txt`\n\n## Tests\n\n- none\n\n## Gates\n\n- none\n")
+task = make_task("e1", ENV_BRIEF)
+rc, out, err = flash(task, ["e1", task["brief"]],
+                     {"STUB_ACTION": "env | sort > env.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n",
+                      "AWS_ACCESS_KEY_ID": "AKIA-EXAMPLE",
+                      "DATABASE_URL": "postgres://example.invalid/db",
+                      "GITHUB_PAT": "pat-example",
+                      "MY_DSN": "dsn-example",
+                      "ANTHROPIC_API_BASE": "https://example.invalid",
+                      "HARMLESS_NAME": "keep-me"})
+env_path = os.path.join(work_dir(task, "e1"), "repo", "env.txt")
+text = read(env_path) if os.path.exists(env_path) else ""
+seen = set(re.findall(r"^([A-Z0-9_]+)=", text, re.M))
+dropped = ["AWS_ACCESS_KEY_ID", "DATABASE_URL", "GITHUB_PAT", "MY_DSN",
+           "ANTHROPIC_API_BASE"]
+kept = ["HARMLESS_NAME", "GH_CONFIG_DIR", "GIT_CONFIG_GLOBAL"]
+check("env: secret-looking names are dropped",
+      rc == 0 and all(n in seen for n in kept)
+      and not any(n in seen for n in dropped),
+      f"exit {rc}\nkept: {[n for n in kept if n in seen]}\n"
+      f"leaked: {[n for n in dropped if n in seen]}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+# --------------------------------------------------------------- selfcheck
+rc, out, err = run([PY, HELPER, "selfcheck"], T,
+                   {"FLASH_OPENCODE": "/nonexistent/opencode",
+                    "FLASH_WORK": os.path.join(T, "selfcheck-work")})
+check("selfcheck: a missing opencode fails without a traceback",
+      rc != 0 and re.search(r"^  FAIL .*opencode", out, re.M) is not None
+      and "opencode is not installed at /nonexistent/opencode" in out
+      and "Traceback" not in out + err,
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("y1", FULL)
+rc, out, err = flash(task, ["y1", task["brief"]],
+                     {"STUB_ACTION": "printf '%s' \"$OPENCODE_CONFIG_CONTENT\" > cfg.json",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+cfg_path = os.path.join(work_dir(task, "y1"), "repo", "cfg.json")
+cfg = json.loads(read(cfg_path)) if os.path.exists(cfg_path) else {}
+check("deny: clerk is refused",
+      cfg.get("permission", {}).get("bash", {}).get("clerk *") == "deny",
+      f"exit {rc}\nconfig: {cfg}\nstdout:\n{out}\nstderr:\n{err}")
 
 shutil.rmtree(T, ignore_errors=True)
 

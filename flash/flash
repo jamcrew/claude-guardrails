@@ -49,13 +49,27 @@ DENY_BASH = [
     "vercel*", "*convex deploy*", "*convex dev*", "*convex env*", "*convex run*",
     "*convex import*", "*convex export*", "stripe *", "wrangler *",
     "npm publish*", "pnpm publish*", "npm install -g*", "npm i -g*", "pnpm add -g*",
-    "opencode*", "claude*",
+    "opencode*", "claude*", "clerk *",
 ]
 
 # Added lines worth a second look in review. A hint for the reader, not a verdict.
 TELLS = re.compile(
     r"\.skip\(|\.only\(|\btodo\(|eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck"
     r"|\bas any\b|:\s*any\b|--no-verify|catch\s*(\(\s*\w*\s*\))?\s*\{\s*\}"
+)
+
+# Removed lines that look like a test: a patch that deletes or rewrites one is
+# worth reading before the rest. A hint for the reader, not a verdict.
+TESTS_LIKE = re.compile(
+    r"^(func test|def test_|it\(|test\(|describe\(|check\(|XCTAssert|assert|expect\(|#expect\(|@Test)"
+)
+
+# Variable names that never reach Flash's process. One pattern, so the fence
+# and the self-check cannot disagree about what looks like a secret.
+SECRETISH = re.compile(
+    r"TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|DEPLOY"
+    r"|DATABASE_URL|COOKIE|_KEY$|_DSN$|_PAT$|^AWS_|^GITHUB_|^GH_|^ANTHROPIC_|^OPENAI_|^CLAUDE_|^NPM_",
+    re.I,
 )
 
 
@@ -102,8 +116,7 @@ def fence_files(d):
 def flash_env(d):
     """The environment Flash's process gets: no tokens, no GitHub, no git credentials."""
     fence_files(d)
-    secretish = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|_KEY$|CREDENTIAL|DEPLOY", re.I)
-    env = {k: v for k, v in os.environ.items() if not secretish.search(k)}
+    env = {k: v for k, v in os.environ.items() if not SECRETISH.search(k)}
     env.pop("SSH_AUTH_SOCK", None)
     env["PATH"] = f"{Path(OPENCODE).parent}:{env.get('PATH', '/usr/bin:/bin')}"
     env.update({
@@ -323,26 +336,43 @@ def cmd_selfcheck(a):
         ok = ok and good
         print(("  ok   " if good else "  FAIL ") + text)
 
-    line(Path(OPENCODE).exists(), f"opencode is at {OPENCODE}")
-    r = subprocess.run([OPENCODE, "auth", "list"], capture_output=True, text=True)
-    line("OpenCode" in ANSI.sub("", r.stdout + r.stderr), "an OpenCode credential is stored")
-    r = subprocess.run([OPENCODE, "models"], capture_output=True, text=True)
-    line(MODEL in r.stdout.split(), f"{MODEL} is offered")
+    has_opencode = Path(OPENCODE).exists()
+    line(has_opencode, f"opencode is at {OPENCODE}" if has_opencode
+         else f"opencode is not installed at {OPENCODE}")
+    if has_opencode:
+        r = subprocess.run([OPENCODE, "auth", "list"], capture_output=True, text=True)
+        line("OpenCode" in ANSI.sub("", r.stdout + r.stderr), "an OpenCode credential is stored")
+        r = subprocess.run([OPENCODE, "models"], capture_output=True, text=True)
+        line(MODEL in r.stdout.split(), f"{MODEL} is offered")
+    else:
+        line(False, "an OpenCode credential is stored (skipped: opencode is not installed)")
+        line(False, f"{MODEL} is offered (skipped: opencode is not installed)")
+
+    has_gh = shutil.which("gh") is not None
+    inherited = set(os.environ)
 
     WORK.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=WORK, prefix=".selfcheck-") as tmp:
         d = Path(tmp)
         env = flash_env(d)
-        r = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, env=env)
-        line(r.returncode != 0 and "not logged in" in (r.stdout + r.stderr).lower(),
-             "GitHub is signed out inside the fence")
+        if has_gh:
+            r = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, env=env)
+            line(r.returncode != 0 and "not logged in" in (r.stdout + r.stderr).lower(),
+                 "GitHub is signed out inside the fence")
+        else:
+            line(False, "gh is not installed")
+            line(False, "GitHub is signed out inside the fence (skipped: gh is not installed)")
         r = subprocess.run(["git", "config", "--get-all", "credential.helper"],
                            capture_output=True, text=True, env=env, cwd=tmp)
         line(r.stdout.strip() == "", "git has no credential helper inside the fence")
-        leaked = [k for k in env if re.search(r"TOKEN|SECRET|API_KEY", k, re.I)]
+        # Only the names the process inherited: the fence adds GH_ and GIT_
+        # names of its own, and those are not leaks.
+        leaked = [k for k in inherited if k in env and SECRETISH.search(k)]
         line(not leaked, "no token or key variables are passed in")
 
-        if a.probe:
+        if a.probe and not has_opencode:
+            line(False, "the fence probe is skipped: opencode is not installed")
+        elif a.probe:
             repo = (d / "repo").resolve()
             repo.mkdir()
             git(["init", "-q"], repo)
@@ -451,9 +481,16 @@ def _run_round(a, d):
     if research:
         allow = ["RESEARCH.md"]
     else:
+        # The patch is cumulative against the base, so round n may still be
+        # carrying a file that only an earlier brief allowed.
         allow = allowed_files(brief)
-        if not allow and n > 1:
-            allow = allowed_files((d / "brief-1.md").read_text())
+        if n > 1:
+            for i in range(1, n):
+                earlier = d / f"brief-{i}.md"
+                if earlier.is_file():
+                    for pat in allowed_files(earlier.read_text()):
+                        if pat not in allow:
+                            allow.append(pat)
         if n == 1:
             missing = []
             if not allow:
@@ -526,6 +563,19 @@ def _run_round(a, d):
             cur = l[6:]
         elif l.startswith("+") and TELLS.search(l):
             hits.append(f"  {cur}: {l[1:].strip()[:140]}")
+    test_changes, cur = [], ""
+    for l in patch.decode(errors="replace").splitlines():
+        if l.startswith("--- "):
+            cur = l[4:].strip()
+            if cur.startswith("a/"):
+                cur = cur[2:]
+            continue
+        if l.startswith("---"):
+            continue
+        if l.startswith("-"):
+            text = l[1:].strip()
+            if TESTS_LIKE.match(text):
+                test_changes.append(f"  {cur}: {text[:140]}")
 
     if not timed_out and not patch and not report_found:
         outcome = "dead"
@@ -566,6 +616,9 @@ def _run_round(a, d):
     if hits:
         print("\nLOOK AT (added lines that often mean a weakened check):")
         print("\n".join(hits[:25]))
+    if test_changes:
+        print("\nTESTS REMOVED OR CHANGED (read these first):")
+        print("\n".join(test_changes[:25]))
 
     print_report(text, research, clone)
 
@@ -583,6 +636,7 @@ def _run_round(a, d):
         "outside": outside,
         "deleted": removed,
         "tells": len(hits),
+        "test_changes": len(test_changes),
         "report_found": report_found,
         "status": status,
         "outcome": outcome,
