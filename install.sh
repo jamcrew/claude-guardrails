@@ -1,0 +1,288 @@
+#!/bin/sh
+# install.sh <kit_dir> - install the guardrails kit for the user in $HOME.
+#
+# Copies the rules, the hook scripts and the updater into
+# ~/.claude/guardrails/, merges the four hook entries into
+# ~/.claude/settings.json, points ~/.claude/CLAUDE.md at the rules, and
+# schedules update.sh once a day with a LaunchAgent.
+#
+# Set GUARDRAILS_NO_LAUNCHCTL=1 to skip launchctl (tests do this).
+set -u
+
+fail() {
+    printf 'guardrails: %s\n' "$*" >&2
+    exit 1
+}
+
+KIT=${1:-}
+[ -n "$KIT" ] || fail "usage: install.sh <kit_dir>"
+[ -d "$KIT" ] || fail "kit dir not found: $KIT"
+KIT=$(cd "$KIT" && pwd -P) || fail "cannot enter $KIT"
+
+HOME_DIR=${HOME:-}
+[ -n "$HOME_DIR" ] || fail "HOME is not set"
+
+[ -f "$KIT/rules/RULES.md" ] || fail "missing $KIT/rules/RULES.md"
+[ -f "$KIT/update.sh" ] || fail "missing $KIT/update.sh"
+[ -f "$KIT/install.sh" ] || fail "missing $KIT/install.sh"
+
+SETTINGS=$HOME_DIR/.claude/settings.json
+DEST=$HOME_DIR/.claude/guardrails
+PLIST=$HOME_DIR/Library/LaunchAgents/com.jamcrew.claude-guardrails.plist
+LOG=$DEST/update.log
+
+# Refuse a bad settings.json before anything on disk changes.
+python3 - "$SETTINGS" <<'PY' || exit 1
+import json
+import os
+import sys
+
+path = sys.argv[1]
+if os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        sys.stderr.write(
+            "guardrails: %s is not valid JSON (%s); nothing installed\n"
+            % (path, e))
+        sys.exit(1)
+    if not isinstance(data, dict):
+        sys.stderr.write(
+            "guardrails: %s is not a JSON object; nothing installed\n" % path)
+        sys.exit(1)
+PY
+
+copy_file() { # src dest mode
+    src=$1
+    dest=$2
+    mode=$3
+    [ -f "$src" ] || fail "missing $src"
+    src_real=$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")
+    dest_real=$(cd "$(dirname "$dest")" && pwd -P)/$(basename "$dest")
+    if [ "$src_real" != "$dest_real" ]; then
+        cp -f "$src" "$dest" || fail "cannot copy $src to $dest"
+    fi
+    chmod "$mode" "$dest" || fail "cannot set mode $mode on $dest"
+}
+
+mkdir -p "$DEST/hooks" || fail "cannot create $DEST/hooks"
+chmod 0755 "$DEST" "$DEST/hooks" || fail "cannot set modes in $DEST"
+
+copy_file "$KIT/rules/RULES.md" "$DEST/RULES.md" 0644
+
+for hook in "$KIT"/hooks/*.py; do
+    [ -f "$hook" ] || continue
+    copy_file "$hook" "$DEST/hooks/$(basename "$hook")" 0644
+done
+
+copy_file "$KIT/update.sh" "$DEST/update.sh" 0755
+copy_file "$KIT/install.sh" "$DEST/install.sh" 0755
+
+if [ -f "$KIT/manifest.json" ]; then
+    copy_file "$KIT/manifest.json" "$DEST/manifest.json" 0644
+fi
+
+# Merge the four hook entries; every other key and hook is left alone.
+python3 - "$SETTINGS" <<'PY' || exit 1
+import json
+import os
+import sys
+import tempfile
+
+path = sys.argv[1]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+
+if os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        sys.stderr.write(
+            "guardrails: %s is not valid JSON (%s); nothing installed\n"
+            % (path, e))
+        sys.exit(1)
+    if not isinstance(data, dict):
+        sys.stderr.write(
+            "guardrails: %s is not a JSON object; nothing installed\n" % path)
+        sys.exit(1)
+    mode = os.stat(path).st_mode & 0o777
+else:
+    data = {}
+    mode = 0o644
+
+MARKERS = ("/.claude/guardrails/", "/.claude/bin/flash/")
+
+COMMANDS = {
+    "code-guard.py": 'python3 "$HOME/.claude/guardrails/hooks/code-guard.py"',
+    "bash-guard.py": 'python3 "$HOME/.claude/guardrails/hooks/bash-guard.py"',
+    "subagent-start.py":
+        'python3 "$HOME/.claude/guardrails/hooks/subagent-start.py"',
+    "session-start.py":
+        'python3 "$HOME/.claude/guardrails/hooks/session-start.py"',
+}
+WANTED = [
+    ("PreToolUse", "Write|Edit|MultiEdit|NotebookEdit",
+     COMMANDS["code-guard.py"], 10),
+    ("PreToolUse", "Bash", COMMANDS["bash-guard.py"], 10),
+    ("SubagentStart", None, COMMANDS["subagent-start.py"], 5),
+    ("SessionStart", "startup|resume|clear|compact",
+     COMMANDS["session-start.py"], 5),
+]
+
+hooks = data.get("hooks")
+if not isinstance(hooks, dict):
+    hooks = {}
+
+for event in list(hooks.keys()):
+    entries = hooks[event]
+    if not isinstance(entries, list):
+        continue
+    kept = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            kept.append(entry)
+            continue
+        inner = entry.get("hooks")
+        if isinstance(inner, list):
+            survivors = []
+            for h in inner:
+                command = h.get("command") if isinstance(h, dict) else None
+                if isinstance(command, str) and any(
+                        marker in command for marker in MARKERS):
+                    continue
+                survivors.append(h)
+            if not survivors:
+                continue
+            entry = dict(entry)
+            entry["hooks"] = survivors
+        kept.append(entry)
+    hooks[event] = kept
+
+for event, matcher, command, timeout in WANTED:
+    entries = hooks.get(event)
+    if not isinstance(entries, list):
+        entries = []
+    entry = {}
+    if matcher is not None:
+        entry["matcher"] = matcher
+    entry["hooks"] = [{
+        "type": "command",
+        "command": command,
+        "timeout": timeout,
+    }]
+    entries.append(entry)
+    hooks[event] = entries
+
+for event in list(hooks.keys()):
+    if isinstance(hooks[event], list) and not hooks[event]:
+        del hooks[event]
+
+data["hooks"] = hooks
+
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.",
+                           suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except Exception:
+        pass
+    raise
+PY
+
+# ~/.claude/CLAUDE.md imports the rules exactly once.
+python3 - "$HOME_DIR/.claude/CLAUDE.md" <<'PY' || exit 1
+import os
+import sys
+import tempfile
+
+path = sys.argv[1]
+line = "@~/.claude/guardrails/RULES.md"
+comment = ("# Rules come from the guardrails kit "
+           "(github.com/jamcrew/claude-guardrails). Edit them there, not here.")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+
+old = ""
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as f:
+        old = f.read()
+
+has_line = any(l.strip() == line for l in old.splitlines())
+
+if not has_line:
+    if old:
+        new = line + "\n" + old
+    else:
+        new = comment + "\n" + line + "\n"
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
+                               prefix=".claude-md.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(new)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+PY
+
+# Daily LaunchAgent, absolute paths expanded now.
+mkdir -p "$HOME_DIR/Library/LaunchAgents" || fail "cannot create LaunchAgents"
+XML_UPDATE=$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$DEST/update.sh") || fail "cannot escape path"
+XML_LOG=$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$LOG") || fail "cannot escape path"
+
+cat > "$PLIST" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.jamcrew.claude-guardrails</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>$XML_UPDATE</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>86400</integer>
+    <key>StandardOutPath</key>
+    <string>$XML_LOG</string>
+    <key>StandardErrorPath</key>
+    <string>$XML_LOG</string>
+</dict>
+</plist>
+PLIST_EOF
+chmod 0644 "$PLIST" || fail "cannot set mode on $PLIST"
+
+if [ "${GUARDRAILS_NO_LAUNCHCTL:-}" != "1" ]; then
+    launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true
+    if ! launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1; then
+        fail "launchctl bootstrap failed for $PLIST"
+    fi
+fi
+
+VERSION=$(python3 - "$DEST/manifest.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        version = int(json.load(f).get("version", 0))
+except Exception:
+    version = 0
+print(version)
+PY
+)
+
+printf 'guardrails %s installed\n' "$VERSION"

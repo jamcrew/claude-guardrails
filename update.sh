@@ -1,0 +1,188 @@
+#!/bin/sh
+# update.sh - fetch, verify and install the newest signed guardrails kit.
+#
+# BASE is $GUARDRAILS_BASE, or the public repo. It may be an http(s) URL or a
+# local folder (tests use a folder). Every update must verify against the
+# public key pinned at ~/.claude/guardrails/signing-public.pem.
+set -u
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+HOME_DIR=${HOME:-}
+[ -n "$HOME_DIR" ] || { log "HOME is not set"; exit 1; }
+
+BASE=${GUARDRAILS_BASE:-https://raw.githubusercontent.com/jamcrew/claude-guardrails/main}
+BASE=${BASE%/}
+INSTALLED=$HOME_DIR/.claude/guardrails
+PINNED=$INSTALLED/signing-public.pem
+
+if [ ! -f "$PINNED" ]; then
+    log "no pinned key; nothing installed"
+    exit 1
+fi
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/guardrails-update.XXXXXX") || {
+    log "cannot create a temp folder; nothing installed"
+    exit 1
+}
+cleanup() {
+    rm -rf "$TMP"
+}
+trap cleanup EXIT HUP INT TERM
+
+fetch() { # fetch <relative path> <destination>
+    case "$BASE" in
+        http://*|https://*)
+            curl -fsSL --max-time 60 "$BASE/$1" -o "$2"
+            ;;
+        *)
+            cp "$BASE/$1" "$2"
+            ;;
+    esac
+}
+
+decode_base64() { # decode_base64 <in> <out>
+    if openssl base64 -d -in "$1" -out "$2" 2>/dev/null; then
+        return 0
+    fi
+    if base64 -D -i "$1" -o "$2" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+if ! fetch manifest.json "$TMP/manifest.json"; then
+    log "cannot fetch manifest.json; nothing installed"
+    exit 1
+fi
+if ! fetch manifest.sig "$TMP/manifest.sig"; then
+    log "signature does not verify; nothing installed"
+    exit 1
+fi
+
+if ! decode_base64 "$TMP/manifest.sig" "$TMP/manifest.der"; then
+    log "signature does not verify; nothing installed"
+    exit 1
+fi
+
+if ! openssl dgst -sha256 -verify "$PINNED" \
+        -signature "$TMP/manifest.der" "$TMP/manifest.json" >/dev/null 2>&1; then
+    log "signature does not verify; nothing installed"
+    exit 1
+fi
+
+if ! python3 - "$TMP/manifest.json" >"$TMP/version" 2>/dev/null <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+version = data["version"]
+if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+    raise ValueError("version is not a non-negative integer")
+files = data["files"]
+if not isinstance(files, dict) or not files:
+    raise ValueError("files is missing or empty")
+for path, digest in files.items():
+    if not isinstance(path, str) or not isinstance(digest, str):
+        raise ValueError("files entry is not text")
+print(version)
+PY
+then
+    log "manifest is not usable; nothing installed"
+    exit 1
+fi
+NEW_VERSION=$(cat "$TMP/version")
+
+OLD_VERSION=0
+if [ -f "$INSTALLED/manifest.json" ]; then
+    OLD_VERSION=$(python3 - "$INSTALLED/manifest.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        version = json.load(f).get("version", 0)
+    if isinstance(version, bool) or not isinstance(version, int):
+        version = 0
+except Exception:
+    version = 0
+print(version)
+PY
+)
+fi
+
+if [ "$NEW_VERSION" -le "$OLD_VERSION" ]; then
+    log "up to date ($OLD_VERSION)"
+    exit 0
+fi
+
+# Refuse unsafe paths before fetching anything.
+if ! python3 - "$TMP/manifest.json" >"$TMP/files.list" 2>"$TMP/files.err" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    files = json.load(f)["files"]
+for path, digest in files.items():
+    if not path or path.startswith("/") or "\\" in path:
+        raise SystemExit("unsafe path")
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise SystemExit("unsafe path")
+    if any(ch.isspace() for ch in path):
+        raise SystemExit("unsafe path")
+    print("%s %s" % (path, digest))
+PY
+then
+    log "unsafe path in manifest; nothing installed"
+    exit 1
+fi
+
+mkdir -p "$TMP/kit" || {
+    log "cannot create a kit folder; nothing installed"
+    exit 1
+}
+
+while read -r rel digest; do
+    [ -n "$rel" ] || continue
+    mkdir -p "$TMP/kit/$(dirname "$rel")" || {
+        log "cannot create $rel; nothing installed"
+        exit 1
+    }
+    if ! fetch "$rel" "$TMP/kit/$rel"; then
+        log "missing file $rel; nothing installed"
+        exit 1
+    fi
+    got=$(shasum -a 256 "$TMP/kit/$rel" | cut -d ' ' -f 1)
+    if [ "$got" != "$digest" ]; then
+        log "sha256 mismatch for $rel; nothing installed"
+        exit 1
+    fi
+done < "$TMP/files.list"
+
+if [ ! -f "$TMP/kit/install.sh" ]; then
+    log "manifest does not carry install.sh; nothing installed"
+    exit 1
+fi
+
+# The manifest is signed and verified; it is also how install.sh learns the
+# installed version, so carry it into the kit folder.
+cp "$TMP/manifest.json" "$TMP/kit/manifest.json" || {
+    log "cannot stage the manifest; nothing installed"
+    exit 1
+}
+
+if sh "$TMP/kit/install.sh" "$TMP/kit" >"$TMP/install.out" 2>&1; then
+    status=0
+else
+    status=$?
+fi
+
+while IFS= read -r line || [ -n "$line" ]; do
+    log "$line"
+done < "$TMP/install.out"
+
+exit "$status"

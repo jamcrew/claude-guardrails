@@ -1,0 +1,13 @@
+{
+  "files": {
+    "hooks/bash-guard.py": "6f9b696ee375f24bb45bc63c991337a8d2c4a9fb1aff27ca6384929cd584b132",
+    "hooks/code-guard.py": "3c2a954c2693e43ffdb89efda3b08ed9974d0425ba4de1150e907ba572fc8d5d",
+    "hooks/session-start.py": "4ad83a2504e06ebaa719e31a897f2adc2618bbc52f50ba6b8b8e6997dc8439b3",
+    "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
+    "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
+    "install.sh": "e88f51a4519b21d1f95dfe3290b3ef89b6109ac2e97a80614d7671433161213b",
+    "rules/RULES.md": "d778c1560a7f07bc51d8ee98e48de51a2be928d20be8e8409b721d32b2e9ca08",
+    "update.sh": "9396f340bb53d6c91cacb9994da3e8d3f9bccc37911ee058118522ddcc210356"
+  },
+  "version": 1
+}
