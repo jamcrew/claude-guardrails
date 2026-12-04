@@ -106,9 +106,20 @@ copy_file() { # src dest mode
     src_real=$(cd "$(dirname "$src")" && pwd -P)/$(basename "$src")
     dest_real=$(cd "$(dirname "$dest")" && pwd -P)/$(basename "$dest")
     if [ "$src_real" != "$dest_real" ]; then
-        cp -f "$src" "$dest" || fail "cannot copy $src to $dest"
+        # Copy beside the destination, then rename over it. A shell that is
+        # still reading the old file (update.sh, while it runs this installer)
+        # keeps the old inode instead of reading new bytes at an old offset.
+        tmp="$dest.tmp.$$"
+        rm -f "$tmp"
+        cp "$src" "$tmp" || { rm -f "$tmp"; fail "cannot copy $src to $dest"; }
+        chmod "$mode" "$tmp" || {
+            rm -f "$tmp"
+            fail "cannot set mode $mode on $dest"
+        }
+        mv -f "$tmp" "$dest" || { rm -f "$tmp"; fail "cannot copy $src to $dest"; }
+    else
+        chmod "$mode" "$dest" || fail "cannot set mode $mode on $dest"
     fi
-    chmod "$mode" "$dest" || fail "cannot set mode $mode on $dest"
 }
 
 mkdir -p "$DEST/hooks" || fail "cannot create $DEST/hooks"

@@ -362,6 +362,11 @@ cat >"$UPDATE_TMP" <<'GUARDRAILS_UPDATE_SCRIPT'
 # it can serve the old manifest.json beside the new manifest.sig. To avoid
 # that, the updater first resolves the newest commit of main and fetches every
 # file from that commit's own URL.
+#
+# The whole body sits in main: the shell parses every line before any of it
+# runs, so an install that replaces this file mid-run cannot change the bytes
+# the running shell still has to read.
+main() {
 set -u
 
 log() {
@@ -623,6 +628,10 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$TMP/install.out"
 
 exit "$status"
+}
+
+main "$@"
+exit $?
 GUARDRAILS_UPDATE_SCRIPT
 chmod 644 "$UPDATE_TMP"
 

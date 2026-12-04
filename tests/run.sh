@@ -1014,6 +1014,126 @@ try:
     check("update: GUARDRAILS_BASE skips the SHA lookup",
           code == 0 and "up to date (11)" in out, out + err)
 
+    # -------------------- a running updater survives being replaced
+    # A Mac on guardrails 4 runs that release's updater, which installs the
+    # newest kit whole. The kit's install.sh replaces update.sh; the shell
+    # still reading the old file must not pick up the new bytes.
+    code, out, err = sign(12)
+    check("sign.sh: signs version 12", code == 0, out + err)
+    BASE12 = copy_kit(os.path.join(T, "base12"))
+
+    home_old_up = os.path.join(T, "home-old-updater")
+    old_up = os.path.join(home_old_up, ".claude", "guardrails", "update.sh")
+    write(old_up, read(os.path.join(ROOT, "tests", "fixtures",
+                                    "update-guardrails-4.sh")))
+    os.chmod(old_up, 0o755)
+    write(pinned(home_old_up), read(TESTPUB))
+
+    code, out, err = run(["sh", old_up],
+                         env={"HOME": home_old_up,
+                              "GUARDRAILS_BASE": BASE12,
+                              "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    installed_old_up = os.path.join(home_old_up, ".claude", "guardrails",
+                                    "update.sh")
+    check("update: the guardrails 4 updater installs the current kit with no "
+          "shell error",
+          code == 0 and "syntax error" not in (out + err)
+          and os.path.isfile(installed_old_up)
+          and read(installed_old_up) == read(os.path.join(BASE12,
+                                                          "update.sh")),
+          repr(out) + repr(err))
+
+    # The same, for a kit whose update.sh is longer near the top, so an old
+    # offset in the running file would land in the middle of a line.
+    LONG_BASE = os.path.join(T, "base-long-update")
+    copy_kit(LONG_BASE)
+    long_src = read(os.path.join(ROOT, "update.sh")).decode().splitlines(True)
+    pad = ["# one more padding line for the longer updater %d\n" % n
+           for n in range(1, 201)]
+    write(os.path.join(LONG_BASE, "update.sh"),
+          "".join(long_src[:13] + pad + long_src[13:]))
+    long_files = {}
+    for rel in ["install.sh", "update.sh", "rules/RULES.md"] + \
+            ["hooks/" + name for name in hooks_only]:
+        long_files[rel] = sha256(os.path.join(LONG_BASE, rel))
+    make_crafted_base(LONG_BASE, long_files, 13)
+
+    home_long = os.path.join(T, "home-long-updater")
+    long_up = os.path.join(home_long, ".claude", "guardrails", "update.sh")
+    write(long_up, read(os.path.join(ROOT, "update.sh")))
+    os.chmod(long_up, 0o755)
+    write(pinned(home_long), read(TESTPUB))
+
+    code, out, err = run(["sh", long_up],
+                         env={"HOME": home_long,
+                              "GUARDRAILS_BASE": LONG_BASE,
+                              "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    installed_long_up = os.path.join(home_long, ".claude", "guardrails",
+                                     "update.sh")
+    check("update: a kit with a longer update.sh installs cleanly over the "
+          "running updater",
+          code == 0 and "syntax error" not in (out + err)
+          and read(installed_long_up) == read(os.path.join(LONG_BASE,
+                                                           "update.sh")),
+          repr(out) + repr(err))
+
+    # copy_file renames a finished copy over the destination, so the old
+    # inode stays behind for whoever still has it open.
+    kit_a = copy_kit(os.path.join(T, "kit-inode-a"))
+    kit_b = copy_kit(os.path.join(T, "kit-inode-b"))
+    write(os.path.join(kit_b, "update.sh"),
+          read(os.path.join(kit_a, "update.sh")) + b"\n# second kit\n")
+    write(os.path.join(kit_b, "rules", "RULES.md"),
+          read(os.path.join(kit_a, "rules", "RULES.md")) + b"\nsecond kit\n")
+
+    home_inode = os.path.join(T, "home-inode")
+    dest_inode = os.path.join(home_inode, ".claude", "guardrails")
+    code1, out1, err1 = run(["sh", os.path.join(kit_a, "install.sh"), kit_a],
+                            env={"HOME": home_inode,
+                                 "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    up_before = os.stat(os.path.join(dest_inode, "update.sh")).st_ino
+    rules_before = os.stat(os.path.join(dest_inode, "RULES.md")).st_ino
+    code2, out2, err2 = run(["sh", os.path.join(kit_b, "install.sh"), kit_b],
+                            env={"HOME": home_inode,
+                                 "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    up_after = os.stat(os.path.join(dest_inode, "update.sh")).st_ino
+    rules_after = os.stat(os.path.join(dest_inode, "RULES.md")).st_ino
+    check("install: copy_file replaces a file by rename, not in place",
+          code1 == 0 and code2 == 0
+          and up_before != up_after and rules_before != rules_after
+          and read(os.path.join(dest_inode, "update.sh"))
+          == read(os.path.join(kit_b, "update.sh"))
+          and read(os.path.join(dest_inode, "RULES.md"))
+          == read(os.path.join(kit_b, "rules", "RULES.md")),
+          repr((up_before, up_after, rules_before, rules_after))
+          + err1 + err2)
+
+    # Nothing temporary stays behind in the folder or in hooks.
+    home_names = os.path.join(T, "home-no-temp")
+    dest_names = os.path.join(home_names, ".claude", "guardrails")
+    code1, out1, err1 = run(["sh", os.path.join(kit_a, "install.sh"), kit_a],
+                            env={"HOME": home_names,
+                                 "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    top_first = set(os.listdir(dest_names))
+    hooks_first = set(os.listdir(os.path.join(dest_names, "hooks")))
+    code2, out2, err2 = run(["sh", os.path.join(kit_a, "install.sh"), kit_a],
+                            env={"HOME": home_names,
+                                 "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    top_second = set(os.listdir(dest_names))
+    hooks_second = set(os.listdir(os.path.join(dest_names, "hooks")))
+    kit_top = {"RULES.md", "install.sh", "update.sh", "manifest.json",
+               "hooks", "JamCrew Guardrails", "python3"}
+    kit_hooks = set(hooks_only)
+    leftover = (top_second - (kit_top | top_first)) | \
+        (hooks_second - (kit_hooks | hooks_first)) | \
+        set(name for name in top_second | hooks_second if ".tmp." in name)
+    check("install: no temporary file is left in the guardrails folder",
+          code1 == 0 and code2 == 0
+          and not (top_first - kit_top) and not (hooks_first - kit_hooks)
+          and not leftover,
+          repr((sorted(top_first), sorted(hooks_first),
+                sorted(top_second), sorted(hooks_second))) + err1 + err2)
+
     # ------------------------------------------------ build-mosyle.sh output
     os.makedirs(os.path.join(ROOT, "mosyle"), exist_ok=True)
     restore_public()
