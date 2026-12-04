@@ -10,6 +10,7 @@ whole diff, applies it to the real checkout, runs the gates and commits.
   flash selfcheck [--probe]            is opencode signed in, is the fence up
   flash new   <task> <repo> [--ref R]  scratch clone, no remote, deps installed
   flash run   <task> <brief.md>        one round (the first, then two fix rounds)
+  flash run   <task> <brief.md> --research  a research brief; writes only RESEARCH.md
   flash apply <task> [--round N]       put the patch on the real checkout
   flash list
   flash rm    <task>
@@ -292,25 +293,38 @@ def cmd_run(a):
         die(f"{a.task} has had its first run and two fix rounds. It goes to Opus now.")
     if not a.model.startswith("opencode-go/"):
         die("only opencode-go/ models: the opencode/ prefix is pay-as-you-go")
-    rules_path = DESK / "RULES.md"
+    research = a.research
+    rules_path = DESK / ("RESEARCH-RULES.md" if research else "RULES.md")
     if not rules_path.exists():
+        if research:
+            die(f"the research rules file is missing: {rules_path}")
         die(f"the standing rules file is missing: {rules_path}")
     brief_path = Path(a.brief).expanduser().resolve()
     brief = brief_path.read_text()
-    allow = allowed_files(brief)
-    if not allow and n > 1:
-        allow = allowed_files((d / "brief-1.md").read_text())
-    if not allow:
-        die("the brief needs a '## Files you may change' section with a list")
-    if n == 1:
-        for need in ("tests", "gates"):
-            if not re.search(rf"^#+\s*{need}\b", brief, re.I | re.M):
-                die(f"the brief needs a '## {need.capitalize()}' section")
+    if research:
+        allow = ["RESEARCH.md"]
+    else:
+        allow = allowed_files(brief)
+        if not allow and n > 1:
+            allow = allowed_files((d / "brief-1.md").read_text())
+        if n == 1:
+            missing = []
+            if not allow:
+                missing.append("a '## Files you may change' section with a list")
+            for need, wording in (("tests", "a '## Tests' section"), ("gates", "a '## Gates' section")):
+                if not re.search(rf"^#+\s*{need}\b", brief, re.I | re.M):
+                    missing.append(wording)
+            if missing:
+                die("the brief needs: " + "; ".join(missing)
+                    + " (for research, use --research and briefs/RESEARCH-TEMPLATE.md)")
+        elif not allow:
+            die("the brief needs a '## Files you may change' section with a list")
     shutil.copyfile(brief_path, d / f"brief-{n}.md")
 
+    label = "RESEARCH REPORT" if research else "FLASH REPORT"
     prompt = (
         f"Your working folder is {clone}. Before anything else run `pwd`. If it prints any other "
-        "folder, write 'FLASH REPORT' and 'STATUS: BLOCKED wrong folder' and stop.\n\n"
+        f"folder, write '{label}' and 'STATUS: BLOCKED wrong folder' and stop.\n\n"
         + rules_path.read_text().rstrip()
         + "\n\n=================== THE BRIEF"
         + (f" (fix round {n - 1}: your earlier work is already in this folder)" if n > 1 else "")
@@ -373,12 +387,26 @@ def cmd_run(a):
         print("\nLOOK AT (added lines that often mean a weakened check):")
         print("\n".join(hits[:25]))
 
-    print("\n--- Flash's report (a claim, not a result) ---")
-    at = text.rfind("FLASH REPORT")
-    tail = text[at:] if at != -1 else "\n".join(text.splitlines()[-40:])
-    if at == -1:
-        print("(no FLASH REPORT block; the last 40 lines of the log follow)")
-    print(tail.strip()[:6000])
+    if research:
+        print("\n--- Flash's research report (a claim, not a result) ---")
+        at = text.rfind("RESEARCH REPORT")
+        if at != -1:
+            print(text[at:].strip()[:6000])
+        else:
+            report = clone / "RESEARCH.md"
+            if report.exists():
+                print("(no RESEARCH REPORT block in the log; RESEARCH.md follows)")
+                print(report.read_text(errors="replace").strip()[:6000])
+            else:
+                print("(no RESEARCH REPORT block; the last 40 lines of the log follow)")
+                print("\n".join(text.splitlines()[-40:]).strip()[:6000])
+    else:
+        print("\n--- Flash's report (a claim, not a result) ---")
+        at = text.rfind("FLASH REPORT")
+        tail = text[at:] if at != -1 else "\n".join(text.splitlines()[-40:])
+        if at == -1:
+            print("(no FLASH REPORT block; the last 40 lines of the log follow)")
+        print(tail.strip()[:6000])
     if n == MAX_ROUNDS:
         print("\nThat was the last fix round. If this is not right, the task goes to Opus.")
 
@@ -450,6 +478,8 @@ def main():
     s.add_argument("brief")
     s.add_argument("--minutes", type=int, default=20)
     s.add_argument("--model", default=MODEL)
+    s.add_argument("--research", action="store_true",
+                   help="a read-only research brief: no Files, Tests or Gates sections; writes only RESEARCH.md")
     s.set_defaults(fn=cmd_run)
 
     s = sub.add_parser("apply")
