@@ -6,8 +6,8 @@
     "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
     "install.sh": "17f5551e1fb07442b31a9ce34263be851b025f70b2616a48421deb11c2d9144c",
-    "rules/RULES.md": "cd7789b5b53288f7554f1fae98f59563e5fd0893b16980495705fc8e0333bf60",
+    "rules/RULES.md": "691d47bf5e30ebb495d39f2e6ebfef7032b95c8653def7d852b5e9737f78af49",
     "update.sh": "1c305090aec3e9a3a3153c64ea4941d9adb388e1a306ce7d35b5a28b2c643f46"
   },
-  "version": 5
+  "version": 6
 }
