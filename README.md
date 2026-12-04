@@ -12,6 +12,8 @@ accounts, emails, client details or keys.
 - `hooks/*.py`: the Flash guard. `code-guard.py` and `bash-guard.py` refuse an
   agent's code writes; `subagent-start.py` tells every agent the rule;
   `session-start.py` reminds the session.
+- `flash/`: the Flash helper, its standing rules for code and for research, and
+  the brief templates.
 - `install.sh`: installs the kit for the user in `$HOME`.
 - `update.sh`: fetches, verifies and installs the newest signed kit.
 - `tools/sign.sh`: writes and signs `manifest.json`.
@@ -41,6 +43,10 @@ newly installed Python is picked up without another install.
 
 The pinned key `~/.claude/guardrails/signing-public.pem` is written at first
 install (by the Mosyle script) and is never replaced by an update.
+
+The Flash helper is copied to `~/.claude/bin/flash/` (the helper 0755, its
+rules and brief templates 0644). Other files already in that folder, such as
+your own briefs or tools, are left exactly as they are.
 
 ## How a Mac stays up to date
 
@@ -74,8 +80,8 @@ picks the change up on its next daily update. A change that is not pushed is
 not done.
 
 `tools/sign.sh [--version N]` lists `rules/RULES.md`, `hooks/*.py`,
-`install.sh` and `update.sh`, writes `manifest.json` with the next version,
-and signs it to `manifest.sig` with the key in the Keychain
+`flash/**`, `install.sh` and `update.sh`, writes `manifest.json` with the next
+version, and signs it to `manifest.sig` with the key in the Keychain
 (`security find-generic-password -s jamcrew-guardrails-signing -w`, PEM
 encoded with base64) or with `GUARDRAILS_SIGNING_KEY_FILE` for tests. It
 verifies its own signature against `keys/signing-public.pem` and fails loudly

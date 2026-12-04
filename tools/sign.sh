@@ -63,6 +63,12 @@ LIST=$WORK/files.list
 {
     printf '%s\n' "rules/RULES.md"
     find hooks -maxdepth 1 -type f -name '*.py' -print
+    if [ -d flash ]; then
+        # A hidden file or folder is never part of the kit: a stray .DS_Store
+        # in the manifest would name a file the public repo does not hold.
+        find flash -type d -name '.*' -prune -o -type f \
+            ! -name '.*' ! -path '*/__pycache__/*' ! -name '*.pyc' -print
+    fi
     printf '%s\n' "install.sh" "update.sh"
 } | LC_ALL=C sort -u >"$LIST" || die "cannot list the kit files"
 

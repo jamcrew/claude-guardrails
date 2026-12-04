@@ -122,6 +122,39 @@ copy_file() { # src dest mode
     fi
 }
 
+make_dir() { # dir - create each missing folder on the way, 0755, leave the rest
+    make=$1
+    rest=$make
+    if [ "${make#/}" != "$make" ]; then
+        built=/
+        rest=${make#/}
+    else
+        built=
+    fi
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        case "$rest" in
+            */*) rest=${rest#*/} ;;
+            *) rest= ;;
+        esac
+        case "$part" in
+            ""|.) continue ;;
+        esac
+        if [ -z "$built" ]; then
+            built=$part
+        elif [ "$built" = "/" ]; then
+            built=/$part
+        else
+            built=$built/$part
+        fi
+        if [ ! -d "$built" ]; then
+            mkdir "$built" || return 1
+            chmod 0755 "$built" || return 1
+        fi
+    done
+    return 0
+}
+
 mkdir -p "$DEST/hooks" || fail "cannot create $DEST/hooks"
 chmod 0755 "$DEST" "$DEST/hooks" || fail "cannot set modes in $DEST"
 
@@ -137,6 +170,34 @@ copy_file "$KIT/install.sh" "$DEST/install.sh" 0755
 
 if [ -f "$KIT/manifest.json" ]; then
     copy_file "$KIT/manifest.json" "$DEST/manifest.json" 0644
+fi
+
+# The Flash helper and the rules that travel beside it live at
+# ~/.claude/bin/flash/, where the rules say the helper is. A file the kit does
+# not carry (a person's own brief, another tool) is left exactly as it is.
+# A folder that is already there keeps its own mode; make_dir only gives 0755
+# to the folders it creates.
+if [ -f "$KIT/flash/flash" ]; then
+    FLASH_DEST=$HOME_DIR/.claude/bin/flash
+    make_dir "$FLASH_DEST" || fail "cannot create $FLASH_DEST"
+    FLASH_FILES=$(find "$KIT/flash" -type d -name '.*' -prune \
+        -o -type f ! -name '.*' ! -path '*/__pycache__/*' \
+        ! -name '*.pyc' -print) ||
+        fail "cannot list $KIT/flash"
+    while IFS= read -r src; do
+        [ -n "$src" ] || continue
+        rel=${src#"$KIT"/}
+        dest=$FLASH_DEST/${rel#flash/}
+        dir=$(dirname "$dest")
+        make_dir "$dir" || fail "cannot create $dir"
+        case "$rel" in
+            flash/flash) flash_mode=0755 ;;
+            *) flash_mode=0644 ;;
+        esac
+        copy_file "$src" "$dest" "$flash_mode"
+    done <<FLASH_LIST
+$FLASH_FILES
+FLASH_LIST
 fi
 
 # The LaunchAgent runs this launcher, not /bin/sh, so macOS names the

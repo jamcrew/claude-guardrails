@@ -150,17 +150,42 @@ def update_commit(home, sha_url, raw_prefix):
                     "GUARDRAILS_NO_LAUNCHCTL": "1"})
 
 
-def copy_kit(dest):
-    os.makedirs(dest, exist_ok=True)
+def flash_files():
+    """Every regular file under flash/, relative to that folder."""
+    root = os.path.join(ROOT, "flash")
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for dirpath, dirnames, names in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+        for name in names:
+            if name.endswith(".pyc"):
+                continue
+            p = os.path.join(dirpath, name)
+            if os.path.isfile(p):
+                out.append(os.path.relpath(p, root))
+    return sorted(out)
+
+
+def kit_files():
+    """Every file the kit signs, relative to ROOT."""
     rels = ["install.sh", "update.sh", "rules/RULES.md"]
     rels += sorted(os.path.relpath(p, ROOT)
                    for p in glob.glob(os.path.join(ROOT, "hooks", "*.py")))
-    for rel in rels:
+    rels += ["flash/" + rel for rel in flash_files()]
+    return sorted(rels)
+
+
+def copy_kit(dest):
+    os.makedirs(dest, exist_ok=True)
+    for rel in kit_files():
         target = os.path.join(dest, rel)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copy2(os.path.join(ROOT, rel), target)
-    shutil.copy2(MANIFEST, os.path.join(dest, "manifest.json"))
-    shutil.copy2(SIG, os.path.join(dest, "manifest.sig"))
+    if os.path.exists(MANIFEST):
+        shutil.copy2(MANIFEST, os.path.join(dest, "manifest.json"))
+    if os.path.exists(SIG):
+        shutil.copy2(SIG, os.path.join(dest, "manifest.sig"))
     return dest
 
 
@@ -480,6 +505,78 @@ try:
     check("install: folders are 0755",
           mode(dest) == 0o755 and mode(os.path.join(dest, "hooks")) == 0o755)
 
+    flash_bin = os.path.join(HOME1, ".claude", "bin")
+    flash_dest = os.path.join(flash_bin, "flash")
+    flash_missing = [
+        rel for rel in flash_files()
+        if not os.path.isfile(os.path.join(flash_dest, rel))
+        or read(os.path.join(flash_dest, rel))
+        != read(os.path.join(ROOT, "flash", rel))]
+    check("install: the Flash helper is installed", flash_missing == [],
+          repr(flash_missing))
+    flash_modes = {
+        rel: (mode(os.path.join(flash_dest, rel))
+              if os.path.exists(os.path.join(flash_dest, rel)) else None)
+        for rel in flash_files()}
+    check("install: flash is 0755, its other files 0644",
+          flash_modes.get("flash") == 0o755
+          and all(m == 0o644 for rel, m in flash_modes.items()
+                  if rel != "flash"), repr(flash_modes))
+    flash_dirs = [flash_bin, flash_dest]
+    for dirpath, dirnames, _ in os.walk(flash_dest):
+        for name in dirnames:
+            flash_dirs.append(os.path.join(dirpath, name))
+    check("install: flash folders are 0755",
+          all(os.path.isdir(d) and mode(d) == 0o755 for d in flash_dirs),
+          repr([(d, oct(mode(d))) for d in flash_dirs
+                if not os.path.isdir(d) or mode(d) != 0o755]))
+
+    kit_no_flash = copy_kit(os.path.join(T, "kit-no-flash"))
+    shutil.rmtree(os.path.join(kit_no_flash, "flash"))
+    home_no_flash = os.path.join(T, "home-no-flash")
+    code, out, err = run(
+        ["sh", os.path.join(kit_no_flash, "install.sh"), kit_no_flash],
+        env={"HOME": home_no_flash, "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    check("install: a kit without flash installs and makes no bin folder",
+          code == 0
+          and not os.path.exists(os.path.join(home_no_flash, ".claude",
+                                              "bin")),
+          repr(out + err))
+
+    kit_hidden = copy_kit(os.path.join(T, "kit-hidden"))
+    write(os.path.join(kit_hidden, "flash", ".DS_Store"),
+          b"a finder leftover\n")
+    home_hidden = os.path.join(T, "home-hidden")
+    code, out, err = run(
+        ["sh", os.path.join(kit_hidden, "install.sh"), kit_hidden],
+        env={"HOME": home_hidden, "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    hidden_dest = os.path.join(home_hidden, ".claude", "bin", "flash")
+    check("install: hidden files in the kit are not installed",
+          code == 0
+          and not os.path.exists(os.path.join(hidden_dest, ".DS_Store"))
+          and os.path.isfile(os.path.join(hidden_dest, "flash")),
+          repr(out + err))
+
+    home_modes = os.path.join(T, "home-existing-modes")
+    existing_bin = os.path.join(home_modes, ".claude", "bin")
+    existing_briefs = os.path.join(existing_bin, "flash", "briefs")
+    os.makedirs(existing_briefs)
+    os.chmod(existing_bin, 0o700)
+    os.chmod(existing_briefs, 0o700)
+    code, out, err = install(home_modes)
+    installed_flash = os.path.join(existing_bin, "flash", "flash")
+    check("install: an existing ~/.claude/bin keeps its mode",
+          code == 0
+          and mode(existing_bin) == 0o700
+          and mode(existing_briefs) == 0o700
+          and os.path.isfile(installed_flash)
+          and mode(installed_flash) == 0o755,
+          repr(out + err) + repr((oct(mode(existing_bin)),
+                                  oct(mode(existing_briefs)),
+                                  oct(mode(installed_flash))
+                                  if os.path.exists(installed_flash)
+                                  else "missing")))
+
     settings = load_settings(HOME1)
     pairs = hook_pairs(settings)
     want = [
@@ -568,8 +665,20 @@ try:
     before_md = read(claude_md)
     before_launcher = read(launcher) if os.path.exists(launcher) else None
     before_plist = read(plist) if os.path.exists(plist) else None
+    my_brief = os.path.join(flash_dest, "briefs", "mine.md")
+    own_tool = os.path.join(flash_dest, "own-tool.sh")
+    write(my_brief, b"my own brief")
+    os.chmod(my_brief, 0o600)
+    write(own_tool, b"#!/bin/sh\nexit 0\n")
+    os.chmod(own_tool, 0o700)
     code, out, err = install(HOME1)
     check("install: second run exits 0", code == 0, err)
+    check("install: other files in ~/.claude/bin/flash are kept",
+          read(my_brief) == b"my own brief" and mode(my_brief) == 0o600
+          and read(own_tool) == b"#!/bin/sh\nexit 0\n"
+          and mode(own_tool) == 0o700,
+          repr((read(my_brief), oct(mode(my_brief)),
+                read(own_tool), oct(mode(own_tool)))))
     check("install: second run leaves settings.json byte-identical",
           read(os.path.join(HOME1, ".claude", "settings.json"))
           == before_settings)
@@ -769,15 +878,39 @@ try:
 
     # ------------------------------------------------------- sign and update
     write(PUB, read(TESTPUB))
+    pycache = os.path.join(ROOT, "flash", "__pycache__")
+    write(os.path.join(pycache, "x.pyc"), b"stale bytecode\n")
+    hidden_top = os.path.join(ROOT, "flash", ".DS_Store")
+    hidden_brief = os.path.join(ROOT, "flash", "briefs", ".DS_Store")
+    write(hidden_top, b"a finder leftover\n")
+    write(hidden_brief, b"a finder leftover\n")
     code, out, err = sign(7)
+    shutil.rmtree(pycache, ignore_errors=True)
+    for path in (hidden_top, hidden_brief):
+        if os.path.exists(path):
+            os.unlink(path)
     check("sign.sh: signs version 7", code == 0, out + err)
 
     manifest = json.load(open(MANIFEST))
-    expected_files = sorted(["rules/RULES.md", "install.sh", "update.sh"] +
-                            ["hooks/" + name for name in hooks_only])
+    expected_files = kit_files()
     check("sign.sh: version is 7", manifest.get("version") == 7, repr(manifest))
     check("sign.sh: lists exactly the kit files",
           sorted(manifest.get("files", {})) == expected_files,
+          repr(sorted(manifest.get("files", {}))))
+    check("sign.sh: lists the flash files",
+          all("flash/" + rel in manifest.get("files", {})
+              for rel in ["flash", "RULES.md", "RESEARCH-RULES.md",
+                          "briefs/TEMPLATE.md",
+                          "briefs/RESEARCH-TEMPLATE.md"]),
+          repr(sorted(manifest.get("files", {}))))
+    check("sign.sh: never lists pycache",
+          not any("__pycache__" in p or p.endswith(".pyc")
+                  for p in manifest.get("files", {})),
+          repr(sorted(manifest.get("files", {}))))
+    check("sign.sh: never lists hidden files",
+          not any(part.startswith(".")
+                  for p in manifest.get("files", {})
+                  for part in p.split("/")),
           repr(sorted(manifest.get("files", {}))))
     check("sign.sh: skips tests, tools, mosyle and the manifest",
           not any(p.startswith(("tests/", "tools/", "mosyle/"))
@@ -831,6 +964,16 @@ try:
           bool(lines) and all(stamp.match(l) for l in lines), repr(lines))
     check("update: reports the installed version",
           any(l.endswith("guardrails 7 installed") for l in lines), repr(lines))
+    flash_up = os.path.join(HOME5, ".claude", "bin", "flash", "flash")
+    check("update: installs the Flash helper from a signed kit",
+          os.path.isfile(flash_up)
+          and sha256(flash_up)
+          == sha256(os.path.join(BASE1, "flash", "flash"))
+          and mode(flash_up) == 0o755,
+          repr((os.path.exists(flash_up),
+                sha256(flash_up) if os.path.isfile(flash_up) else None,
+                sha256(os.path.join(BASE1, "flash", "flash")),
+                oct(mode(flash_up)) if os.path.isfile(flash_up) else None)))
 
     code, out, err = update(HOME5, BASE1)
     check("update: same version says up to date", code == 0, out + err)
@@ -1053,8 +1196,7 @@ try:
     write(os.path.join(LONG_BASE, "update.sh"),
           "".join(long_src[:13] + pad + long_src[13:]))
     long_files = {}
-    for rel in ["install.sh", "update.sh", "rules/RULES.md"] + \
-            ["hooks/" + name for name in hooks_only]:
+    for rel in kit_files():
         long_files[rel] = sha256(os.path.join(LONG_BASE, rel))
     make_crafted_base(LONG_BASE, long_files, 13)
 
