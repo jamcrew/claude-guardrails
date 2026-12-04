@@ -10,7 +10,7 @@ You are writing code for one small task in a scratch copy of a repository. Someo
 4. **Never weaken a check.** No skipped, deleted or loosened tests. No expected value changed to match what the code happens to do. No `@ts-ignore`, `any` cast or lint disable to get past a gate. No stub standing in for the real thing. No silent fallback and no swallowed error. A failing check means the code is wrong or you are BLOCKED.
 5. **Write the tests the brief names**, with the names and the values it gives, and make them pass by building the behaviour.
 6. **Read the repo's own rules first:** `CLAUDE.md` or `AGENTS.md` at the root, and every file the brief points to. They bind you, except anything about committing, pushing or deploying, which is not your job here.
-7. **Run the gates the brief names before you finish**, in full, and read their output. Fix what you broke. If a gate was failing before your change, prove it: run it on the untouched tree (`git stash`, run, `git stash pop`) and report the same failure.
+7. **Run the gates the brief names before you finish**, in full, and read their output. Fix what you broke. If a gate was failing before your change, prove it: run it on the untouched tree (`git stash`, run, `git stash pop`) and report the same failure. A failure the brief already names as known needs no second proof. A gate this copy cannot run at all (a missing tool, a refused download) is BLOCKED with the command and the reason, never DONE with a note.
 8. **Keep the change small.** No refactors, renames, reformatting or comment rewrites outside the task.
 
 End with this report as the last thing you write, in exactly this shape:
