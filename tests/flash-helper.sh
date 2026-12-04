@@ -485,6 +485,66 @@ check("env: secret-looking names are dropped",
       f"leaked: {[n for n in dropped if n in seen]}\n"
       f"stdout:\n{out}\nstderr:\n{err}")
 
+# ------------------------------------------------------- the config fence
+CONFIG_ACTION = ("printf '%s' \"$OPENCODE_CONFIG_DIR\" > cfgdir.txt; "
+                 "cat \"$OPENCODE_CONFIG_DIR/AGENTS.md\" > notes.txt; "
+                 "ls -A \"$OPENCODE_CONFIG_DIR\" > listing.txt")
+
+task = make_task("g1", FULL)
+rc, out, err = flash(task, ["g1", task["brief"]],
+                     {"STUB_ACTION": CONFIG_ACTION,
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+clone = os.path.join(work_dir(task, "g1"), "repo")
+cfgdir_path = os.path.join(clone, "cfgdir.txt")
+notes_path = os.path.join(clone, "notes.txt")
+listing_path = os.path.join(clone, "listing.txt")
+cfgdir = read(cfgdir_path) if os.path.exists(cfgdir_path) else ""
+notes = read(notes_path) if os.path.exists(notes_path) else ""
+listing = read(listing_path).split() if os.path.exists(listing_path) else []
+check("config: opencode gets the fence's own config folder",
+      rc == 2
+      and os.path.dirname(cfgdir) == work_dir(task, "g1")
+      and os.path.basename(cfgdir) == "opencode-config"
+      and "FENCE-ISOLATED-7Q" in notes and listing == ["AGENTS.md"],
+      f"exit {rc}\ncfgdir: {cfgdir!r}\nnotes: {notes!r}\nlisting: {listing!r}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("g2", FULL)
+rc, out, err = flash(task, ["g2", task["brief"]],
+                     {"STUB_ACTION": CONFIG_ACTION,
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+clone = os.path.join(work_dir(task, "g2"), "repo")
+cfgdir_path = os.path.join(clone, "cfgdir.txt")
+cfgdir = read(cfgdir_path) if os.path.exists(cfgdir_path) else ""
+check("config: the config folder is not inside the clone",
+      rc == 2 and cfgdir != "" and not cfgdir.startswith(clone + os.sep),
+      f"exit {rc}\ncfgdir: {cfgdir!r}\nclone: {clone!r}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("g3", FULL)
+rc, out, err = flash(task, ["g3", task["brief"]],
+                     {"STUB_ACTION": CONFIG_ACTION,
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n",
+                      "OPENCODE_CONFIG_DIR": "/somewhere/else"})
+clone = os.path.join(work_dir(task, "g3"), "repo")
+cfgdir_path = os.path.join(clone, "cfgdir.txt")
+cfgdir = read(cfgdir_path) if os.path.exists(cfgdir_path) else ""
+check("config: the owner's config variable is not inherited",
+      rc == 2
+      and os.path.dirname(cfgdir) == work_dir(task, "g3")
+      and os.path.basename(cfgdir) == "opencode-config",
+      f"exit {rc}\ncfgdir: {cfgdir!r}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("g4", FULL)
+rc, out, err = flash(task, ["g4", task["brief"]],
+                     {"STUB_ACTION": "printf '%s' \"${OPENCODE_DISABLE_PROJECT_CONFIG:-unset}\" > pc.txt",
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+pc_path = os.path.join(work_dir(task, "g4"), "repo", "pc.txt")
+pc = read(pc_path) if os.path.exists(pc_path) else ""
+check("config: project instruction lookup is off",
+      rc == 2 and pc == "1",
+      f"exit {rc}\nvalue: {pc!r}\nstdout:\n{out}\nstderr:\n{err}")
+
 # --------------------------------------------------------------- selfcheck
 rc, out, err = run([PY, HELPER, "selfcheck"], T,
                    {"FLASH_OPENCODE": "/nonexistent/opencode",

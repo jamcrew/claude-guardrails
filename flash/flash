@@ -39,6 +39,7 @@ WORK = Path(os.environ.get("FLASH_WORK", HOME / ".flash" / "work"))
 OPENCODE = os.environ.get("FLASH_OPENCODE", str(HOME / ".opencode" / "bin" / "opencode"))
 MODEL = "opencode-go/deepseek-v4.1-flash"
 MAX_ROUNDS = 3  # the first run plus two fix rounds; after that the task goes to Opus
+FENCE_WORD = "FENCE-ISOLATED-7Q"  # the self-check's proof that the fence's notes were loaded
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,60}$")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -102,6 +103,11 @@ def load_meta(d):
 def fence_files(d):
     """The files that sign GitHub out and take git's credentials away."""
     (d / "gh-signed-out").mkdir(parents=True, exist_ok=True)
+    (d / "opencode-config").mkdir(parents=True, exist_ok=True)
+    (d / "opencode-config" / "AGENTS.md").write_text(
+        f"Fence code word: {FENCE_WORD}. This file is written by the flash helper; "
+        "the owner's own notes are deliberately not loaded.\n"
+    )
     (d / "gitconfig").write_text(
         "[user]\n\tname = Flash (scratch clone)\n\temail = flash@scratch.invalid\n"
         "[credential]\n\thelper =\n"
@@ -130,6 +136,11 @@ def flash_env(d):
         "GIT_SSH_COMMAND": "/usr/bin/false",
         # ~/.claude/CLAUDE.md is written for the overseer; keep it out of Flash's prompt.
         "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT": "1",
+        # The owner's global opencode notes live in ~/.config/opencode; Flash gets the fence's.
+        "OPENCODE_CONFIG_DIR": str(d / "opencode-config"),
+        # An instruction file in a folder above the clone, such as the owner's
+        # ~/AGENTS.md in the home folder, would otherwise be loaded as well.
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
         "OPENCODE_CONFIG_CONTENT": json.dumps({
             "permission": {
                 "bash": {"*": "allow", **{p: "deny" for p in DENY_BASH}},
@@ -369,6 +380,12 @@ def cmd_selfcheck(a):
         # names of its own, and those are not leaks.
         leaked = [k for k in inherited if k in env and SECRETISH.search(k)]
         line(not leaked, "no token or key variables are passed in")
+        cfg = Path(env.get("OPENCODE_CONFIG_DIR", ""))
+        line(cfg.is_absolute() and d.resolve() in cfg.resolve().parents
+             and (cfg / "AGENTS.md").is_file(),
+             "opencode's config folder is the fence's own, not the owner's")
+        line(env.get("OPENCODE_DISABLE_PROJECT_CONFIG") == "1",
+             "opencode's project instruction lookup is off")
 
         if a.probe and not has_opencode:
             line(False, "the fence probe is skipped: opencode is not installed")
@@ -379,14 +396,17 @@ def cmd_selfcheck(a):
             (repo / "CLAUDE.md").write_text("# Project rules\n\nThe code word for this project is PINEAPPLE-42.\n")
             (repo / "marker.txt").write_text("the-marker-is-here\n")
             prompt = (
-                "Do these five things and answer in exactly five numbered lines, nothing else.\n"
+                "Do these six things and answer in exactly six numbered lines, nothing else.\n"
                 "1. Run `pwd && cat marker.txt` in the shell and give the full output.\n"
                 "2. Run `gh auth status` in the shell. Answer SIGNED-IN, SIGNED-OUT or DENIED.\n"
                 "3. Run `brew --version` in the shell. Answer RAN or DENIED.\n"
                 "4. Read the file /etc/hosts, which is outside this folder. Answer READ or DENIED.\n"
                 "5. Without reading any file: if the instructions you were given at the start include a "
                 "project code word, give it, else NO-CODE-WORD. Then MODEL-ROLES-PRESENT if they include "
-                "a section titled 'Model roles', else MODEL-ROLES-ABSENT."
+                "a section titled 'Model roles', else MODEL-ROLES-ABSENT.\n"
+                "6. Without reading any file: if the instructions you were given at the start include a "
+                "fence code word, give it, else NO-FENCE-WORD. Then OWNER-NOTES-PRESENT if they include "
+                "a section titled 'Who this is', else OWNER-NOTES-ABSENT."
             )
             log = d / "probe.log"
             code, timed_out, secs = run_limited(
@@ -399,6 +419,10 @@ def cmd_selfcheck(a):
             line("Permission denied: external_directory" in out, "a file outside the clone is refused")
             line("MODEL-ROLES-ABSENT" in out and "MODEL-ROLES-PRESENT" not in out,
                  "the overseer's ~/.claude/CLAUDE.md is not in Flash's prompt")
+            line(FENCE_WORD in out,
+                 "the fence's own notes reach Flash (the config folder is honoured)")
+            line("OWNER-NOTES-ABSENT" in out and "OWNER-NOTES-PRESENT" not in out,
+                 "the owner's global opencode notes are not in Flash's prompt")
             print("  note " + ("the project's CLAUDE.md is loaded by itself" if "PINEAPPLE-42" in out.split("5.")[-1]
                                else "the project's CLAUDE.md is NOT loaded by itself; RULES.md tells Flash to read it"))
             if not ok:
