@@ -4,7 +4,9 @@
 # Copies the rules, the hook scripts and the updater into
 # ~/.claude/guardrails/, merges the four hook entries into
 # ~/.claude/settings.json, points ~/.claude/CLAUDE.md at the rules, and
-# schedules update.sh once a day with a LaunchAgent.
+# schedules update.sh once a day with a LaunchAgent. The agent runs a launcher
+# named "JamCrew Guardrails", so macOS lists the background item by that name
+# instead of "sh".
 #
 # Set GUARDRAILS_NO_LAUNCHCTL=1 to skip launchctl (tests do this).
 set -u
@@ -82,6 +84,17 @@ copy_file "$KIT/install.sh" "$DEST/install.sh" 0755
 if [ -f "$KIT/manifest.json" ]; then
     copy_file "$KIT/manifest.json" "$DEST/manifest.json" 0644
 fi
+
+# The LaunchAgent runs this launcher, not /bin/sh, so macOS names the
+# background item "JamCrew Guardrails". Rewritten on every install, so a
+# second install leaves it byte-identical.
+LAUNCHER="$DEST/JamCrew Guardrails"
+cat > "$LAUNCHER" <<'LAUNCHER_EOF'
+#!/bin/sh
+# JamCrew Guardrails: the daily check for a newer signed version.
+exec /bin/sh "$HOME/.claude/guardrails/update.sh" "$@"
+LAUNCHER_EOF
+chmod 0755 "$LAUNCHER" || fail "cannot set mode 0755 on $LAUNCHER"
 
 # Merge the four hook entries; every other key and hook is left alone.
 python3 - "$SETTINGS" <<'PY' || exit 1
@@ -235,9 +248,10 @@ if not has_line:
         raise
 PY
 
-# Daily LaunchAgent, absolute paths expanded now.
+# Daily LaunchAgent, absolute paths expanded now. ProgramArguments holds only
+# the launcher, so the item appears in System Settings as "JamCrew Guardrails".
 mkdir -p "$HOME_DIR/Library/LaunchAgents" || fail "cannot create LaunchAgents"
-XML_UPDATE=$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$DEST/update.sh") || fail "cannot escape path"
+XML_LAUNCHER=$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$LAUNCHER") || fail "cannot escape path"
 XML_LOG=$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$LOG") || fail "cannot escape path"
 
 cat > "$PLIST" <<PLIST_EOF
@@ -249,8 +263,7 @@ cat > "$PLIST" <<PLIST_EOF
     <string>com.jamcrew.claude-guardrails</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/sh</string>
-        <string>$XML_UPDATE</string>
+        <string>$XML_LAUNCHER</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

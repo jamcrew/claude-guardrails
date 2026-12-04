@@ -27,16 +27,22 @@ alone, makes `~/.claude/CLAUDE.md` import `@~/.claude/guardrails/RULES.md`
 once, and writes the LaunchAgent
 `~/Library/LaunchAgents/com.jamcrew.claude-guardrails.plist`.
 
+It also writes an executable launcher named exactly `JamCrew Guardrails` in
+`~/.claude/guardrails/` (0755), which execs `sh update.sh`. The LaunchAgent
+runs that launcher, so macOS names the background item "JamCrew Guardrails"
+instead of "sh".
+
 The pinned key `~/.claude/guardrails/signing-public.pem` is written at first
 install (by the Mosyle script) and is never replaced by an update.
 
 ## How a Mac stays up to date
 
-The LaunchAgent runs `/bin/sh ~/.claude/guardrails/update.sh` at load and
-every 86400 seconds. `update.sh` fetches `manifest.json` and `manifest.sig`
-from the public repo, checks the signature against the pinned key, refuses
-anything whose version is not newer or whose files do not match their sha256,
-and only then runs the fetched `install.sh`. A downloaded key is never
+The LaunchAgent runs the `JamCrew Guardrails` launcher in
+`~/.claude/guardrails/`, which execs `/bin/sh ~/.claude/guardrails/update.sh`,
+at load and every 86400 seconds. `update.sh` fetches `manifest.json` and
+`manifest.sig` from the public repo, checks the signature against the pinned key,
+refuses anything whose version is not newer or whose files do not match their
+sha256, and only then runs the fetched `install.sh`. A downloaded key is never
 trusted. Log: `~/.claude/guardrails/update.log`.
 
 `update.sh` takes `GUARDRAILS_BASE` (an http(s) URL or a local folder) for

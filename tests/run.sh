@@ -9,6 +9,7 @@ import glob
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -277,17 +278,54 @@ try:
                          "com.jamcrew.claude-guardrails.plist")
     plist_text = read(plist).decode() if os.path.exists(plist) else ""
     check("install: LaunchAgent exists", os.path.isfile(plist), plist)
-    check("install: LaunchAgent runs the installed update.sh",
-          "/bin/sh" in plist_text and
-          os.path.join(dest, "update.sh") in plist_text, plist_text)
+
+    launcher = os.path.join(dest, "JamCrew Guardrails")
+    launcher_body = (b"#!/bin/sh\n"
+                     b"# JamCrew Guardrails: the daily check for a newer signed"
+                     b" version.\n"
+                     b'exec /bin/sh "$HOME/.claude/guardrails/update.sh"'
+                     b' "$@"\n')
+    check("install: launcher exists", os.path.isfile(launcher), launcher)
+    check("install: launcher is executable",
+          os.path.isfile(launcher) and mode(launcher) == 0o755,
+          oct(mode(launcher)) if os.path.exists(launcher) else "missing")
+    check("install: launcher holds the three expected lines",
+          os.path.isfile(launcher)
+          and read(launcher) == launcher_body,
+          repr(read(launcher)) if os.path.exists(launcher) else "missing")
+
+    try:
+        with open(plist, "rb") as f:
+            plist_data = plistlib.load(f)
+    except Exception as e:
+        plist_data = None
+        check("install: LaunchAgent is a readable plist", False, str(e))
+    else:
+        check("install: LaunchAgent is a readable plist", True)
+    check("install: LaunchAgent runs the launcher alone",
+          isinstance(plist_data, dict)
+          and plist_data.get("ProgramArguments") == [launcher],
+          repr(plist_data.get("ProgramArguments") if isinstance(
+              plist_data, dict) else None))
+    check("install: LaunchAgent no longer calls /bin/sh directly",
+          "/bin/sh" not in plist_text, plist_text)
     check("install: LaunchAgent is daily at load",
-          "<key>RunAtLoad</key>" in plist_text and "<true/>" in plist_text
-          and "<integer>86400</integer>" in plist_text, plist_text)
+          isinstance(plist_data, dict)
+          and plist_data.get("Label") == "com.jamcrew.claude-guardrails"
+          and plist_data.get("RunAtLoad") is True
+          and plist_data.get("StartInterval") == 86400,
+          repr(plist_data))
     check("install: LaunchAgent logs to update.log",
-          os.path.join(dest, "update.log") in plist_text, plist_text)
+          isinstance(plist_data, dict)
+          and plist_data.get("StandardOutPath") == os.path.join(
+              dest, "update.log")
+          and plist_data.get("StandardErrorPath") == os.path.join(
+              dest, "update.log"), repr(plist_data))
 
     before_settings = read(os.path.join(HOME1, ".claude", "settings.json"))
     before_md = read(claude_md)
+    before_launcher = read(launcher) if os.path.exists(launcher) else None
+    before_plist = read(plist) if os.path.exists(plist) else None
     code, out, err = install(HOME1)
     check("install: second run exits 0", code == 0, err)
     check("install: second run leaves settings.json byte-identical",
@@ -295,6 +333,12 @@ try:
           == before_settings)
     check("install: second run leaves CLAUDE.md byte-identical",
           read(claude_md) == before_md)
+    check("install: second run leaves the launcher byte-identical",
+          before_launcher is not None and os.path.exists(launcher)
+          and read(launcher) == before_launcher)
+    check("install: second run leaves the LaunchAgent byte-identical",
+          before_plist is not None and os.path.exists(plist)
+          and read(plist) == before_plist)
 
     # -------------------------------------- existing settings are preserved
     HOME2 = os.path.join(T, "home2")
