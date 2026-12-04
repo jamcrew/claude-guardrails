@@ -164,6 +164,185 @@ def make_crafted_base(base, files_obj, version):
     return base
 
 
+CLT = os.path.join(ROOT, "bootstrap", "clt.sh")
+CLT_NOW = 1800000000
+CLT_LIST_REAL = (
+    "Software Update Tool\n"
+    "\n"
+    "Finding available software\n"
+    "Software Update found the following new or updated software:\n"
+    "* Label: Command Line Tools for Xcode 26.5-26.5\n"
+    "\tTitle: Command Line Tools for Xcode 26.5, Version: 26.5, "
+    "Size: 920416KiB, Recommended: YES, \n"
+    "* Label: Command Line Tools for Xcode 26.6-26.6\n"
+    "\tTitle: Command Line Tools for Xcode 26.6, Version: 26.6, "
+    "Size: 920431KiB, Recommended: YES, \n"
+)
+CLT_LIST_VSORT = (
+    "Software Update Tool\n"
+    "\n"
+    "Finding available software\n"
+    "Software Update found the following new or updated software:\n"
+    "* Label: Command Line Tools for Xcode 9.4-9.4\n"
+    "\tTitle: Command Line Tools for Xcode 9.4, Version: 9.4, "
+    "Size: 900000KiB, Recommended: YES, \n"
+    "* Label: Command Line Tools for Xcode 16.0-16.0\n"
+    "\tTitle: Command Line Tools for Xcode 16.0, Version: 16.0, "
+    "Size: 910000KiB, Recommended: YES, \n"
+    "* Label: macOS Tahoe 26.7-25H100\n"
+    "\tTitle: macOS Tahoe 26.7, Version: 26.7, "
+    "Size: 9000000KiB, Recommended: YES, \n"
+)
+CLT_LIST_NONE = (
+    "Software Update Tool\n"
+    "\n"
+    "Finding available software\n"
+    "Software Update found the following new or updated software:\n"
+    "* Label: macOS Tahoe 26.7-25H100\n"
+    "\tTitle: macOS Tahoe 26.7, Version: 26.7, "
+    "Size: 9000000KiB, Recommended: YES, \n"
+)
+
+
+def clt_env(f, now=CLT_NOW):
+    """Every CLT_* setting points inside f; nothing touches the real Mac."""
+    return {
+        "CLT_XCODE_SELECT": os.path.join(f, "xcode-select"),
+        "CLT_SOFTWAREUPDATE": os.path.join(f, "softwareupdate"),
+        "CLT_DIR": os.path.join(f, "CLT"),
+        "CLT_MARKER": os.path.join(f, "marker"),
+        "CLT_STATE_DIR": os.path.join(f, "state"),
+        "CLT_LOCK": os.path.join(f, "lock"),
+        "CLT_NOW": str(now),
+        "CLT_CHECK_EVERY": "604800",
+        "CLT_LOCK_STALE": "7200",
+        "TMPDIR": f,
+        "PATH": os.path.join(f, "stubs") + ":" + os.environ.get("PATH", ""),
+    }
+
+
+def clt_fakes(f):
+    """The fake xcode-select, softwareupdate and python3/git stubs in f."""
+    os.makedirs(os.path.join(f, "stubs"), exist_ok=True)
+    xs = os.path.join(f, "xcode-select")
+    su = os.path.join(f, "softwareupdate")
+    xspath = shlex.quote(os.path.join(f, "xs-path"))
+    calls = shlex.quote(os.path.join(f, "calls"))
+    # clt_env points CLT_MARKER at this same file.
+    marker = shlex.quote(os.path.join(f, "marker"))
+    clt_dir = shlex.quote(os.path.join(f, "CLT"))
+    listing = shlex.quote(os.path.join(f, "list"))
+
+    write(xs, "#!/bin/sh\n"
+              'if [ "${1:-}" = "-p" ]; then\n'
+              "    if [ -f " + xspath + " ]; then\n"
+              "        cat " + xspath + "\n"
+              "        exit 0\n"
+              "    fi\n"
+              "    printf 'no developer folder\\n' >&2\n"
+              "    exit 2\n"
+              "fi\n"
+              'if [ "${1:-}" = "--switch" ]; then\n'
+              "    printf '%s\\n' \"$2\" >" + xspath + "\n"
+              "    printf 'switch %s\\n' \"$2\" >>" + calls + "\n"
+              "    exit 0\n"
+              "fi\n"
+              "exit 2\n")
+    os.chmod(xs, 0o755)
+
+    write(su, "#!/bin/sh\n"
+              "printf '%s\\n' \"$*\" >>" + calls + "\n"
+              'case "$1" in\n'
+              "    -l|-i)\n"
+              "        if [ -e " + marker + " ]; then\n"
+              "            printf 'marker:yes\\n' >>" + calls + "\n"
+              "        else\n"
+              "            printf 'marker:no\\n' >>" + calls + "\n"
+              "        fi\n"
+              "        ;;\n"
+              "esac\n"
+              'case "$1" in\n'
+              "    -l)\n"
+              "        if [ -f " + listing + " ]; then\n"
+              "            cat " + listing + "\n"
+              "        fi\n"
+              "        rc=0\n"
+              "        if [ -f " + shlex.quote(os.path.join(f, "list-rc")) +
+              " ]; then\n"
+              "            rc=$(cat " +
+              shlex.quote(os.path.join(f, "list-rc")) + ")\n"
+              "        fi\n"
+              '        exit "$rc"\n'
+              "        ;;\n"
+              "    -i)\n"
+              "        printf 'Downloading\\n'\n"
+              "        printf 'Done\\n'\n"
+              "        rc=0\n"
+              "        if [ -f " + shlex.quote(os.path.join(f, "install-rc")) +
+              " ]; then\n"
+              "            rc=$(cat " +
+              shlex.quote(os.path.join(f, "install-rc")) + ")\n"
+              "        fi\n"
+              '        if [ "$rc" -eq 0 ]; then\n'
+              "            mkdir -p " + clt_dir + "/usr/bin\n"
+              "            for n in python3 git; do\n"
+              "                printf '#!/bin/sh\\nexit 0\\n' >" + clt_dir +
+              "/usr/bin/$n\n"
+              "                chmod 755 " + clt_dir + "/usr/bin/$n\n"
+              "            done\n"
+              "            if [ -f " + shlex.quote(os.path.join(
+                  f, "install-selects")) + " ]; then\n"
+              "                printf '%s\\n' " + clt_dir + " >" + xspath +
+              "\n"
+              "            fi\n"
+              "        fi\n"
+              '        exit "$rc"\n'
+              "        ;;\n"
+              "esac\n"
+              "exit 0\n")
+    os.chmod(su, 0o755)
+
+    for name in ("python3", "git"):
+        stub = os.path.join(f, "stubs", name)
+        write(stub, "#!/bin/sh\n"
+                    "printf '%s\\n' " + name + " >>" +
+                    shlex.quote(os.path.join(f, "stub-calls")) + "\n")
+        os.chmod(stub, 0o755)
+
+
+def clt_ready(f):
+    """Make f describe a Mac whose Command Line Tools are ready."""
+    bin_dir = os.path.join(f, "CLT", "usr", "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    for name in ("python3", "git"):
+        p = os.path.join(bin_dir, name)
+        write(p, "#!/bin/sh\nexit 0\n")
+        os.chmod(p, 0o755)
+    write(os.path.join(f, "xs-path"), os.path.join(f, "CLT") + "\n")
+
+
+def clt_calls(f):
+    p = os.path.join(f, "calls")
+    if not os.path.exists(p):
+        return []
+    return read(p).decode().splitlines()
+
+
+def clt_stamp(f):
+    return os.path.join(f, "state", "clt-last-check")
+
+
+def clt_stamp_text(f):
+    p = clt_stamp(f)
+    if not os.path.exists(p):
+        return ""
+    return read(p).decode().strip()
+
+
+def clt_run(f, now=CLT_NOW):
+    return run(["sh", CLT], env=clt_env(f, now))
+
+
 # Save (and later restore) the real pinned key and manifest.
 orig_pub = read(PUB) if os.path.exists(PUB) else None
 orig_manifest = read(MANIFEST) if os.path.exists(MANIFEST) else None
@@ -214,7 +393,8 @@ try:
 
     # ---------------------------------------------------------- shell syntax
     for rel in ("install.sh", "update.sh", "tools/sign.sh",
-                "tools/build-mosyle.sh", "tests/run.sh"):
+                "tools/build-mosyle.sh", "tests/run.sh",
+                "bootstrap/clt.sh"):
         code, out, err = run(["sh", "-n", os.path.join(ROOT, rel)])
         check("sh -n %s" % rel, code == 0, out + err)
 
@@ -647,6 +827,15 @@ try:
               "no pinned key; nothing installed" in body)
         check("build-mosyle: generated script logs each step",
               "/var/log/jamcrew-claude-guardrails.log" in body)
+        check("build-mosyle: generated script embeds clt.sh",
+              "GUARDRAILS_CLT_SCRIPT" in body and
+              "Software Update offers no Command Line Tools; not installed"
+              in body)
+        check("build-mosyle: the tools step runs before the update",
+              body.index("GUARDRAILS_CLT_SCRIPT") <
+              body.index("running the guardrails update"))
+        check("build-mosyle: skips the update when the tools are not ready",
+              "guardrails update skipped for $U" in body)
 
     # build fails without the public key
     SKEL = os.path.join(T, "skel")
@@ -657,6 +846,263 @@ try:
                                              "build-mosyle.sh")], cwd=SKEL)
     check("build-mosyle: fails when the public key is missing",
           code != 0 and "signing-public.pem" in err, out + err)
+
+    # build fails without bootstrap/clt.sh, with the key in place
+    SKEL2 = os.path.join(T, "skel-clt")
+    os.makedirs(os.path.join(SKEL2, "tools"))
+    os.makedirs(os.path.join(SKEL2, "keys"))
+    for rel in ("tools/build-mosyle.sh", "install.sh", "update.sh",
+                "keys/signing-public.pem"):
+        shutil.copy2(os.path.join(ROOT, rel), os.path.join(SKEL2, rel))
+    code, out, err = run(["sh", os.path.join(SKEL2, "tools",
+                                             "build-mosyle.sh")], cwd=SKEL2)
+    check("build-mosyle: fails when bootstrap/clt.sh is missing",
+          code != 0 and "bootstrap/clt.sh" in err, out + err)
+
+    # ---------------------------------------------- bootstrap/clt.sh behaviour
+    f = os.path.join(T, "clt-recent")
+    clt_fakes(f)
+    clt_ready(f)
+    write(clt_stamp(f), str(CLT_NOW - 100))
+    code, out, err = clt_run(f)
+    check("clt: ready and checked recently does nothing",
+          code == 0 and not os.path.exists(os.path.join(f, "calls"))
+          and "Command Line Tools ready" in out, out + err)
+
+    fi = os.path.join(T, "clt-install")
+    clt_fakes(fi)
+    write(os.path.join(fi, "list"), CLT_LIST_REAL)
+    code, out, err = clt_run(fi)
+    icalls = clt_calls(fi)
+    check("clt: missing tools are installed",
+          code == 0
+          and icalls.count("-i Command Line Tools for Xcode 26.6-26.6") == 1
+          and [l for l in icalls if l.startswith("marker:")]
+          == ["marker:yes", "marker:yes"]
+          and not os.path.exists(os.path.join(fi, "marker"))
+          and not os.path.exists(os.path.join(fi, "lock"))
+          and clt_stamp_text(fi) == str(CLT_NOW)
+          and "Command Line Tools installed" in out,
+          out + err + repr(icalls))
+    check("clt: selects the tools when nothing is selected",
+          ("switch " + os.path.join(fi, "CLT")) in icalls, repr(icalls))
+
+    fv = os.path.join(T, "clt-vsort")
+    clt_fakes(fv)
+    write(os.path.join(fv, "list"), CLT_LIST_VSORT)
+    code, out, err = clt_run(fv)
+    vcalls = clt_calls(fv)
+    check("clt: picks the newest version, not the last in text order",
+          code == 0
+          and "-i Command Line Tools for Xcode 16.0-16.0" in vcalls
+          and "-i Command Line Tools for Xcode 9.4-9.4" not in vcalls,
+          out + err + repr(vcalls))
+
+    fs = os.path.join(T, "clt-selects")
+    clt_fakes(fs)
+    write(os.path.join(fs, "list"), CLT_LIST_REAL)
+    write(os.path.join(fs, "install-selects"), "")
+    code, out, err = clt_run(fs)
+    scalls = clt_calls(fs)
+    check("clt: leaves an existing selection alone",
+          code == 0
+          and not any(l.startswith("switch ") for l in scalls),
+          out + err + repr(scalls))
+
+    fn = os.path.join(T, "clt-none")
+    clt_fakes(fn)
+    write(os.path.join(fn, "list"), CLT_LIST_NONE)
+    code, out, err = clt_run(fn)
+    ncalls = clt_calls(fn)
+    check("clt: nothing offered is a clear failure",
+          code == 1
+          and not any(l.startswith("-i ") for l in ncalls)
+          and "Software Update offers no Command Line Tools; not installed"
+          in out
+          and not os.path.exists(os.path.join(fn, "marker"))
+          and not os.path.exists(clt_stamp(fn)), out + err + repr(ncalls))
+
+    fl = os.path.join(T, "clt-listfail")
+    clt_fakes(fl)
+    write(os.path.join(fl, "list"), CLT_LIST_REAL)
+    write(os.path.join(fl, "list-rc"), "1")
+    code, out, err = clt_run(fl)
+    check("clt: a failed listing is a clear failure",
+          code == 1
+          and "cannot list Software Update; not installed" in out
+          and not os.path.exists(os.path.join(fl, "marker")), out + err)
+
+    fz = os.path.join(T, "clt-installfail")
+    clt_fakes(fz)
+    write(os.path.join(fz, "list"), CLT_LIST_REAL)
+    write(os.path.join(fz, "install-rc"), "1")
+    code, out, err = clt_run(fz)
+    check("clt: a failed install is a clear failure",
+          code == 1
+          and "Command Line Tools install failed (exit 1)" in out
+          and "Done" in out
+          and not os.path.exists(os.path.join(fz, "marker"))
+          and not os.path.exists(os.path.join(fz, "lock"))
+          and not os.path.exists(clt_stamp(fz)), out + err)
+
+    check("clt: never runs the python3 or git stubs",
+          not any(os.path.exists(os.path.join(x, "stub-calls"))
+                  for x in (fn, fl, fz)), repr([fn, fl, fz]))
+
+    fw = os.path.join(T, "clt-weekly")
+    clt_fakes(fw)
+    clt_ready(fw)
+    write(clt_stamp(fw), str(CLT_NOW - 691200))
+    write(os.path.join(fw, "list"), CLT_LIST_REAL)
+    code, out, err = clt_run(fw)
+    wcalls = clt_calls(fw)
+    followed = False
+    for i, line in enumerate(wcalls):
+        if (line == "-l" and i + 1 < len(wcalls)
+                and wcalls[i + 1] == "marker:no"):
+            followed = True
+    check("clt: weekly check installs a newer version",
+          code == 0
+          and followed
+          and wcalls.count("-i Command Line Tools for Xcode 26.6-26.6") == 1
+          and clt_stamp_text(fw) == str(CLT_NOW)
+          and "updating Command Line Tools: Command Line Tools for Xcode "
+              "26.6-26.6" in out
+          and "Command Line Tools updated" in out,
+          out + err + repr(wcalls))
+
+    fu = os.path.join(T, "clt-uptodate")
+    clt_fakes(fu)
+    clt_ready(fu)
+    write(clt_stamp(fu), str(CLT_NOW - 691200))
+    write(os.path.join(fu, "list"), CLT_LIST_NONE)
+    code, out, err = clt_run(fu)
+    ucalls = clt_calls(fu)
+    check("clt: weekly check with nothing new",
+          code == 0
+          and not any(l.startswith("-i ") for l in ucalls)
+          and clt_stamp_text(fu) == str(CLT_NOW)
+          and "Command Line Tools are up to date" in out,
+          out + err + repr(ucalls))
+
+    fr = os.path.join(T, "clt-retry")
+    clt_fakes(fr)
+    clt_ready(fr)
+    write(clt_stamp(fr), str(CLT_NOW - 691200))
+    write(os.path.join(fr, "list-rc"), "1")
+    code, out, err = clt_run(fr)
+    check("clt: weekly check retries after a failed listing",
+          code == 0
+          and clt_stamp_text(fr) == str(CLT_NOW - 691200)
+          and "cannot list Software Update; will check again next run" in out,
+          out + err)
+
+    fk = os.path.join(T, "clt-updatefail")
+    clt_fakes(fk)
+    clt_ready(fk)
+    write(clt_stamp(fk), str(CLT_NOW - 691200))
+    write(os.path.join(fk, "list"), CLT_LIST_REAL)
+    write(os.path.join(fk, "install-rc"), "1")
+    code, out, err = clt_run(fk)
+    check("clt: a failed update keeps a ready Mac ready",
+          code == 0
+          and "Command Line Tools update failed (exit 1)" in out, out + err)
+
+    fb = os.path.join(T, "clt-badstamp")
+    clt_fakes(fb)
+    clt_ready(fb)
+    write(clt_stamp(fb), "soon")
+    write(os.path.join(fb, "list"), CLT_LIST_NONE)
+    code, out, err = clt_run(fb)
+    bcalls = clt_calls(fb)
+    check("clt: a bad stamp counts as due",
+          code == 0 and "-l" in bcalls, out + err + repr(bcalls))
+
+    fll = os.path.join(T, "clt-livelock")
+    clt_fakes(fll)
+    write(os.path.join(fll, "list"), CLT_LIST_REAL)
+    lock = os.path.join(fll, "lock")
+    os.makedirs(lock)
+    write(os.path.join(lock, "pid"), "%d\n" % os.getpid())
+    lock_now = int(os.stat(lock).st_mtime) + 10
+    code, out, err = clt_run(fll, now=lock_now)
+    check("clt: a live lock makes a missing install wait",
+          code == 1
+          and not os.path.exists(os.path.join(fll, "calls"))
+          and "another Command Line Tools install is running" in out
+          and os.path.isdir(lock)
+          and read(os.path.join(lock, "pid")).decode().strip()
+          == str(os.getpid()), out + err)
+
+    flm = os.path.join(T, "clt-livelock-marker")
+    clt_fakes(flm)
+    write(os.path.join(flm, "list"), CLT_LIST_REAL)
+    write(os.path.join(flm, "marker"), "")
+    lockm = os.path.join(flm, "lock")
+    os.makedirs(lockm)
+    write(os.path.join(lockm, "pid"), "%d\n" % os.getpid())
+    lockm_now = int(os.stat(lockm).st_mtime) + 10
+    code, out, err = clt_run(flm, now=lockm_now)
+    check("clt: a waiting run leaves another run's marker alone",
+          code == 1
+          and not os.path.exists(os.path.join(flm, "calls"))
+          and os.path.exists(os.path.join(flm, "marker")), out + err)
+
+    fnt = os.path.join(T, "clt-no-tmp")
+    clt_fakes(fnt)
+    clt_ready(fnt)
+    write(clt_stamp(fnt), str(CLT_NOW - 691200))
+    write(os.path.join(fnt, "list"), CLT_LIST_REAL)
+    code, out, err = run(["sh", CLT],
+                         env=dict(clt_env(fnt),
+                                  TMPDIR=os.path.join(fnt, "missing")))
+    ntcalls = clt_calls(fnt)
+    check("clt: a ready Mac stays ready without a temp file",
+          code == 0
+          and "cannot create a temp file" in out
+          and not any(l.startswith("-i ") for l in ntcalls),
+          out + err + repr(ntcalls))
+
+    flr = os.path.join(T, "clt-livelock-ready")
+    clt_fakes(flr)
+    clt_ready(flr)
+    write(clt_stamp(flr), str(CLT_NOW - 691200))
+    lockr = os.path.join(flr, "lock")
+    os.makedirs(lockr)
+    write(os.path.join(lockr, "pid"), "%d\n" % os.getpid())
+    lockr_now = int(os.stat(lockr).st_mtime) + 10
+    code, out, err = clt_run(flr, now=lockr_now)
+    check("clt: a live lock leaves a ready Mac ready",
+          code == 0 and not os.path.exists(os.path.join(flr, "calls")),
+          out + err)
+
+    fd = os.path.join(T, "clt-deadlock")
+    clt_fakes(fd)
+    write(os.path.join(fd, "list"), CLT_LIST_REAL)
+    gone = subprocess.Popen(["sh", "-c", "exit 0"])
+    gone.wait()
+    lockd = os.path.join(fd, "lock")
+    os.makedirs(lockd)
+    write(os.path.join(lockd, "pid"), "%d\n" % gone.pid)
+    code, out, err = clt_run(fd)
+    dcalls = clt_calls(fd)
+    check("clt: takes over a dead lock",
+          code == 0
+          and any(l.startswith("-i ") for l in dcalls)
+          and not os.path.exists(lockd), out + err + repr(dcalls))
+
+    fo = os.path.join(T, "clt-oldlock")
+    clt_fakes(fo)
+    write(os.path.join(fo, "list"), CLT_LIST_REAL)
+    locko = os.path.join(fo, "lock")
+    os.makedirs(locko)
+    write(os.path.join(locko, "pid"), "%d\n" % os.getpid())
+    old_now = int(os.stat(locko).st_mtime) + 7201
+    code, out, err = clt_run(fo, now=old_now)
+    ocalls = clt_calls(fo)
+    check("clt: takes over an old lock",
+          code == 0 and any(l.startswith("-i ") for l in ocalls),
+          out + err + repr(ocalls))
 
     # ----------------------------------------------------- the hooks' own tests
     code, out, err = run(["sh", os.path.join(ROOT, "hooks", "tests.sh")],

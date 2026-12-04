@@ -54,6 +54,11 @@ Claude Code and opencode for the console user, adds the zsh PATH lines, writes
 the pinned key if missing, then runs the same verified update. Log:
 `/var/log/jamcrew-claude-guardrails.log`.
 
+Before that update the bootstrap runs `bootstrap/clt.sh`, which is not part of
+the signed kit: it installs Apple's Command Line Tools when a Mac has none, so
+there is a real `python3` and `git`, checks Software Update for a newer version
+about once a week, and skips the guardrails update while the tools are missing.
+
 ## Changing a rule
 
 Ask a session to change `rules/RULES.md` (or a hook, which Flash writes and
