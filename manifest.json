@@ -1,13 +1,18 @@
 {
   "files": {
+    "flash/RESEARCH-RULES.md": "7ff1d9721e744e2d79271c73a9d4a52c5c30ec1a70be1ff00eda3c85c16ed2fc",
+    "flash/RULES.md": "78bbcb4bb1c46d8e101a4aa9c4580fc396badd55f620cd330afcd97c91eed2f8",
+    "flash/briefs/RESEARCH-TEMPLATE.md": "d129579ae60b6b65466ebb44101cc15f4f644528ca0f6244fe79b0ec3030f631",
+    "flash/briefs/TEMPLATE.md": "67899bc3efddd8c5a80d3dc6fd09d6d0c9dd638429816b315beba0c082f0ce07",
+    "flash/flash": "6231611345d9aa640008984ad5de015b539e100a020dadcb4ba6bb0416f477f4",
     "hooks/bash-guard.py": "6f9b696ee375f24bb45bc63c991337a8d2c4a9fb1aff27ca6384929cd584b132",
     "hooks/code-guard.py": "3c2a954c2693e43ffdb89efda3b08ed9974d0425ba4de1150e907ba572fc8d5d",
     "hooks/session-start.py": "3485ea9471712f2b7d9513acb52775caf3e481c53a016bda4a8abcfb026d1e32",
     "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
-    "install.sh": "d951f0f72f90356e2ce2b33e33d403d0788b83c49ad44f83711bc529f25fd578",
-    "rules/RULES.md": "691d47bf5e30ebb495d39f2e6ebfef7032b95c8653def7d852b5e9737f78af49",
+    "install.sh": "3a06f4c590e3c8fb520730037b27f3d129d69c8e0a140d5734a22469a76e886e",
+    "rules/RULES.md": "af9414f887248f49aeb9aae4af837187d13dd9901f47f4049170a96ceb210e34",
     "update.sh": "e783cff723d21a57f35797f584bcfb6f848866b9ec3dbc90b10896ade8a5b425"
   },
-  "version": 7
+  "version": 8
 }
