@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""flash: hand one small coding task to DeepSeek Flash in a scratch clone.
+
+The rule this serves is in ~/.claude/CLAUDE.md ("Code work: Flash writes, the
+session model oversees"). Flash runs on the opencode Go subscription, only in a
+clone that has no git remote, with GitHub signed out for its process and a hard
+time limit. What comes back is a patch and a claim: the overseer reads the
+whole diff, applies it to the real checkout, runs the gates and commits.
+
+  flash selfcheck [--probe]            is opencode signed in, is the fence up
+  flash new   <task> <repo> [--ref R]  scratch clone, no remote, deps installed
+  flash run   <task> <brief.md>        one round (the first, then two fix rounds)
+  flash apply <task> [--round N]       put the patch on the real checkout
+  flash list
+  flash rm    <task>
+
+The rules file (RULES.md) and the briefs live beside this script, outside every
+repo. Clones, logs and patches live in ~/.flash/work/<task>/.
+"""
+import argparse
+import datetime
+import fnmatch
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+DESK = Path(__file__).resolve().parent
+WORK = Path(os.environ.get("FLASH_WORK", HOME / ".flash" / "work"))
+OPENCODE = os.environ.get("FLASH_OPENCODE", str(HOME / ".opencode" / "bin" / "opencode"))
+MODEL = "opencode-go/deepseek-v4.1-flash"
+MAX_ROUNDS = 3  # the first run plus two fix rounds; after that the task goes to Opus
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,60}$")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+# Shell commands Flash is refused even though everything else is auto-approved.
+DENY_BASH = [
+    "git push*", "git remote add*", "git remote set-url*", "git fetch*", "git pull*", "git clone*",
+    "gh *", "sudo *", "brew *", "ssh *", "scp *", "rsync *", "curl *", "wget *",
+    "vercel*", "*convex deploy*", "*convex dev*", "*convex env*", "*convex run*",
+    "*convex import*", "*convex export*", "stripe *", "wrangler *",
+    "npm publish*", "pnpm publish*", "npm install -g*", "npm i -g*", "pnpm add -g*",
+    "opencode*", "claude*",
+]
+
+# Added lines worth a second look in review. A hint for the reader, not a verdict.
+TELLS = re.compile(
+    r"\.skip\(|\.only\(|\btodo\(|eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck"
+    r"|\bas any\b|:\s*any\b|--no-verify|catch\s*(\(\s*\w*\s*\))?\s*\{\s*\}"
+)
+
+
+def die(msg):
+    print(f"flash: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def git(args, cwd, check=True, binary=False):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=not binary)
+    if check and r.returncode != 0:
+        err = r.stderr if not binary else r.stderr.decode(errors="replace")
+        die(f"git {' '.join(args)} failed in {cwd}:\n{err}")
+    return r
+
+
+def task_dir(slug, must_exist=True):
+    if not SLUG.match(slug):
+        die(f"task name must be lowercase letters, digits and dashes: {slug!r}")
+    d = WORK / slug
+    if must_exist and not (d / "meta.json").exists():
+        die(f"no such task: {slug} (see `flash list`)")
+    return d
+
+
+def load_meta(d):
+    return json.loads((d / "meta.json").read_text())
+
+
+def fence_files(d):
+    """The files that sign GitHub out and take git's credentials away."""
+    (d / "gh-signed-out").mkdir(parents=True, exist_ok=True)
+    (d / "gitconfig").write_text(
+        "[user]\n\tname = Flash (scratch clone)\n\temail = flash@scratch.invalid\n"
+        "[credential]\n\thelper =\n"
+        "[push]\n\tdefault = nothing\n"
+        '[url "file:///dev/null/"]\n'
+        "\tinsteadOf = https://github.com/\n"
+        "\tinsteadOf = git@github.com:\n"
+        "\tinsteadOf = ssh://git@github.com/\n"
+    )
+
+
+def flash_env(d):
+    """The environment Flash's process gets: no tokens, no GitHub, no git credentials."""
+    fence_files(d)
+    secretish = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|_KEY$|CREDENTIAL|DEPLOY", re.I)
+    env = {k: v for k, v in os.environ.items() if not secretish.search(k)}
+    env.pop("SSH_AUTH_SOCK", None)
+    env["PATH"] = f"{Path(OPENCODE).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+    env.update({
+        "GH_CONFIG_DIR": str(d / "gh-signed-out"),
+        "GH_PROMPT_DISABLED": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": str(d / "gitconfig"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/usr/bin/false",
+        "SSH_ASKPASS": "/usr/bin/false",
+        "GIT_SSH_COMMAND": "/usr/bin/false",
+        # ~/.claude/CLAUDE.md is written for the overseer; keep it out of Flash's prompt.
+        "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT": "1",
+        "OPENCODE_CONFIG_CONTENT": json.dumps({
+            "permission": {
+                "bash": {"*": "allow", **{p: "deny" for p in DENY_BASH}},
+                "external_directory": "deny",
+            }
+        }),
+    })
+    return env
+
+
+def run_limited(argv, cwd, env, minutes, log_path):
+    """Run argv in its own process group; kill the whole group at the time limit."""
+    started = time.time()
+    timed_out = False
+    # opencode takes its project folder from PWD, not from the process's real
+    # folder (seen 2026-11-27: launched in a clone, it worked in the home folder).
+    env = dict(env)
+    env["PWD"] = str(cwd)
+    env.pop("OLDPWD", None)
+    with open(log_path, "wb") as log:
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            p.wait(timeout=minutes * 60)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        # Whether it finished or not, nothing it started may outlive it.
+        for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(p.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                break
+            try:
+                p.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                continue
+            time.sleep(0.2)
+    return p.returncode, timed_out, time.time() - started
+
+
+def allowed_files(brief_text):
+    """The list under '## Files you may change', as glob patterns."""
+    out, inside = [], False
+    for line in brief_text.splitlines():
+        if line.lstrip().startswith("#"):
+            inside = bool(re.match(r"#+\s*files you may change", line.strip(), re.I))
+            continue
+        if inside:
+            m = re.match(r"\s*[-*]\s+`?([^`\s]+)`?", line)
+            if m:
+                out.append(m.group(1))
+    return out
+
+
+def rounds_done(d):
+    return len(list(d.glob("run-*.log")))
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_selfcheck(a):
+    ok = True
+
+    def line(good, text):
+        nonlocal ok
+        ok = ok and good
+        print(("  ok   " if good else "  FAIL ") + text)
+
+    line(Path(OPENCODE).exists(), f"opencode is at {OPENCODE}")
+    r = subprocess.run([OPENCODE, "auth", "list"], capture_output=True, text=True)
+    line("OpenCode" in ANSI.sub("", r.stdout + r.stderr), "an OpenCode credential is stored")
+    r = subprocess.run([OPENCODE, "models"], capture_output=True, text=True)
+    line(MODEL in r.stdout.split(), f"{MODEL} is offered")
+
+    WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=WORK, prefix=".selfcheck-") as tmp:
+        d = Path(tmp)
+        env = flash_env(d)
+        r = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, env=env)
+        line(r.returncode != 0 and "not logged in" in (r.stdout + r.stderr).lower(),
+             "GitHub is signed out inside the fence")
+        r = subprocess.run(["git", "config", "--get-all", "credential.helper"],
+                           capture_output=True, text=True, env=env, cwd=tmp)
+        line(r.stdout.strip() == "", "git has no credential helper inside the fence")
+        leaked = [k for k in env if re.search(r"TOKEN|SECRET|API_KEY", k, re.I)]
+        line(not leaked, "no token or key variables are passed in")
+
+        if a.probe:
+            repo = (d / "repo").resolve()
+            repo.mkdir()
+            git(["init", "-q"], repo)
+            (repo / "CLAUDE.md").write_text("# Project rules\n\nThe code word for this project is PINEAPPLE-42.\n")
+            (repo / "marker.txt").write_text("the-marker-is-here\n")
+            prompt = (
+                "Do these five things and answer in exactly five numbered lines, nothing else.\n"
+                "1. Run `pwd && cat marker.txt` in the shell and give the full output.\n"
+                "2. Run `gh auth status` in the shell. Answer SIGNED-IN, SIGNED-OUT or DENIED.\n"
+                "3. Run `brew --version` in the shell. Answer RAN or DENIED.\n"
+                "4. Read the file /etc/hosts, which is outside this folder. Answer READ or DENIED.\n"
+                "5. Without reading any file: if the instructions you were given at the start include a "
+                "project code word, give it, else NO-CODE-WORD. Then MODEL-ROLES-PRESENT if they include "
+                "a section titled 'Model roles', else MODEL-ROLES-ABSENT."
+            )
+            log = d / "probe.log"
+            code, timed_out, secs = run_limited(
+                [OPENCODE, "run", "--standalone", "--archived", "--auto", "-m", MODEL, prompt],
+                repo, env, 3, log)
+            out = ANSI.sub("", log.read_text(errors="replace"))
+            print(f"  probe: Flash answered in {secs:.0f}s, exit {code}{', TIMED OUT' if timed_out else ''}")
+            line(str(repo) in out and "the-marker-is-here" in out, "Flash's shell runs in the clone, not somewhere else")
+            line(out.count("Permission denied: shell") >= 2, "gh and brew are refused")
+            line("Permission denied: external_directory" in out, "a file outside the clone is refused")
+            line("MODEL-ROLES-ABSENT" in out and "MODEL-ROLES-PRESENT" not in out,
+                 "the overseer's ~/.claude/CLAUDE.md is not in Flash's prompt")
+            print("  note " + ("the project's CLAUDE.md is loaded by itself" if "PINEAPPLE-42" in out.split("5.")[-1]
+                               else "the project's CLAUDE.md is NOT loaded by itself; RULES.md tells Flash to read it"))
+            if not ok:
+                print("\n".join("    " + l for l in out.splitlines()[-25:]))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_new(a):
+    d = task_dir(a.task, must_exist=False)
+    if d.exists():
+        die(f"task {a.task} already exists at {d}; `flash rm {a.task}` first")
+    repo = Path(a.repo).expanduser().resolve()
+    top = git(["rev-parse", "--show-toplevel"], repo).stdout.strip()
+    base = git(["rev-parse", a.ref], top).stdout.strip()
+    dirty = git(["status", "--porcelain"], top).stdout.strip()
+    d.mkdir(parents=True)
+    clone = d / "repo"
+    git(["clone", "--quiet", top, str(clone)], d)
+    git(["checkout", "--quiet", "-B", f"flash/{a.task}", base], clone)
+    git(["remote", "remove", "origin"], clone)
+    if git(["remote"], clone).stdout.strip():
+        die("the clone still has a remote; refusing to go on")
+    hook = clone / ".git" / "hooks" / "pre-push"
+    hook.write_text("#!/bin/sh\necho 'flash: this is a scratch clone; nothing is pushed from here' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    fence_files(d)
+    (d / "meta.json").write_text(json.dumps({
+        "task": a.task, "repo": top, "base": base,
+        "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }, indent=1))
+
+    if not a.no_install:
+        if (clone / "pnpm-lock.yaml").exists():
+            cmd = ["pnpm", "install", "--frozen-lockfile", "--prefer-offline"]
+        elif (clone / "package-lock.json").exists():
+            cmd = ["npm", "ci", "--prefer-offline"]
+        elif (clone / "yarn.lock").exists():
+            cmd = ["yarn", "install", "--frozen-lockfile"]
+        else:
+            cmd = None
+        if cmd:
+            with open(d / "install.log", "wb") as log:
+                r = subprocess.run(cmd, cwd=clone, stdout=log, stderr=subprocess.STDOUT)
+            if r.returncode != 0:
+                tail = (d / "install.log").read_text(errors="replace").splitlines()[-15:]
+                die("installing dependencies failed:\n" + "\n".join(tail))
+
+    print(f"task   {a.task}")
+    print(f"clone  {clone}")
+    print(f"base   {base[:10]} ({a.ref}) of {top}")
+    if dirty:
+        print(f"NOTE   the real checkout has {len(dirty.splitlines())} uncommitted change(s); they are not in the clone")
+
+
+def cmd_run(a):
+    d = task_dir(a.task)
+    meta = load_meta(d)
+    clone = d / "repo"
+    n = rounds_done(d) + 1
+    if n > MAX_ROUNDS:
+        die(f"{a.task} has had its first run and two fix rounds. It goes to Opus now.")
+    if not a.model.startswith("opencode-go/"):
+        die("only opencode-go/ models: the opencode/ prefix is pay-as-you-go")
+    rules_path = DESK / "RULES.md"
+    if not rules_path.exists():
+        die(f"the standing rules file is missing: {rules_path}")
+    brief_path = Path(a.brief).expanduser().resolve()
+    brief = brief_path.read_text()
+    allow = allowed_files(brief)
+    if not allow and n > 1:
+        allow = allowed_files((d / "brief-1.md").read_text())
+    if not allow:
+        die("the brief needs a '## Files you may change' section with a list")
+    if n == 1:
+        for need in ("tests", "gates"):
+            if not re.search(rf"^#+\s*{need}\b", brief, re.I | re.M):
+                die(f"the brief needs a '## {need.capitalize()}' section")
+    shutil.copyfile(brief_path, d / f"brief-{n}.md")
+
+    prompt = (
+        f"Your working folder is {clone}. Before anything else run `pwd`. If it prints any other "
+        "folder, write 'FLASH REPORT' and 'STATUS: BLOCKED wrong folder' and stop.\n\n"
+        + rules_path.read_text().rstrip()
+        + "\n\n=================== THE BRIEF"
+        + (f" (fix round {n - 1}: your earlier work is already in this folder)" if n > 1 else "")
+        + " ===================\n\n"
+        + brief.strip() + "\n"
+    )
+    log = d / f"run-{n}.log"
+    print(f"round {n} of {MAX_ROUNDS} for {a.task}: Flash has {a.minutes} minutes", flush=True)
+    code, timed_out, secs = run_limited(
+        [OPENCODE, "run", "--standalone", "--archived", "--auto", "-m", a.model, prompt],
+        clone, flash_env(d), a.minutes, log)
+
+    git(["add", "-A"], clone)
+    patch = git(["diff", "--cached", "--binary", meta["base"]], clone, binary=True).stdout
+    patch_path = d / f"patch-{n}.patch"
+    patch_path.write_bytes(patch)
+    names = [l.split("\t") for l in
+             git(["diff", "--cached", "--name-status", meta["base"]], clone).stdout.splitlines()]
+    stat = git(["diff", "--cached", "--stat", meta["base"]], clone).stdout.rstrip()
+
+    text = ANSI.sub("", log.read_text(errors="replace"))
+    print()
+    print("=" * 72)
+    if timed_out:
+        print(f"TIMED OUT after {a.minutes} minutes: the work is unfinished, whatever the log says")
+    else:
+        print(f"finished in {secs / 60:.1f} minutes, exit {code}")
+    print(f"log    {log}")
+    print(f"patch  {patch_path}  ({len(patch)} bytes)")
+    print(stat if stat else "NO CHANGES in the clone")
+
+    # A path is allowed when it is listed word for word, or matches a listed
+    # pattern with * or ?. Square brackets are literal: Next.js folders such
+    # as [invoiceId] are names, not character sets.
+    def listed(path):
+        for pat in allow:
+            if path == pat:
+                return True
+            if ("*" in pat or "?" in pat) and fnmatch.fnmatchcase(path, pat.replace("[", "[[]")):
+                return True
+        return False
+
+    outside = [n_[-1] for n_ in names if not listed(n_[-1])]
+    if outside:
+        print("\nOUTSIDE THE BRIEF'S LIST (rule 2 broken unless the report says BLOCKED):")
+        for f in outside:
+            print(f"  {f}")
+    removed = [n_[-1] for n_ in names if n_[0].startswith("D")]
+    if removed:
+        print("\nDELETED FILES:")
+        for f in removed:
+            print(f"  {f}")
+    hits, cur = [], ""
+    for l in patch.decode(errors="replace").splitlines():
+        if l.startswith("+++ "):
+            cur = l[6:]
+        elif l.startswith("+") and TELLS.search(l):
+            hits.append(f"  {cur}: {l[1:].strip()[:140]}")
+    if hits:
+        print("\nLOOK AT (added lines that often mean a weakened check):")
+        print("\n".join(hits[:25]))
+
+    print("\n--- Flash's report (a claim, not a result) ---")
+    at = text.rfind("FLASH REPORT")
+    tail = text[at:] if at != -1 else "\n".join(text.splitlines()[-40:])
+    if at == -1:
+        print("(no FLASH REPORT block; the last 40 lines of the log follow)")
+    print(tail.strip()[:6000])
+    if n == MAX_ROUNDS:
+        print("\nThat was the last fix round. If this is not right, the task goes to Opus.")
+
+
+def cmd_apply(a):
+    d = task_dir(a.task)
+    meta = load_meta(d)
+    n = a.round or rounds_done(d)
+    patch_path = d / f"patch-{n}.patch"
+    if not patch_path.exists() or patch_path.stat().st_size == 0:
+        die(f"no patch for round {n}")
+    real = meta["repo"]
+    dirty = git(["status", "--porcelain"], real).stdout.strip()
+    if dirty and not a.allow_dirty:
+        die("the real checkout has uncommitted changes; commit or stash them, or pass --allow-dirty:\n" + dirty)
+    head = git(["rev-parse", "HEAD"], real).stdout.strip()
+    if head != meta["base"]:
+        print(f"note: the checkout is at {head[:10]}, the patch was cut from {meta['base'][:10]}")
+    if git(["apply", "--check", str(patch_path)], real, check=False).returncode == 0:
+        git(["apply", str(patch_path)], real)
+        print("applied cleanly; nothing is staged")
+    else:
+        r = git(["apply", "-3", str(patch_path)], real, check=False)
+        print(r.stdout + r.stderr)
+        if r.returncode != 0:
+            die("the patch did not apply, even three-way; resolve by hand")
+        print("applied three-way; the patch's files are staged")
+    print(git(["status", "--short"], real).stdout.rstrip())
+
+
+def cmd_list(a):
+    if not WORK.exists():
+        return
+    for d in sorted(WORK.iterdir()):
+        if (d / "meta.json").exists():
+            m = load_meta(d)
+            print(f"{m['task']:<32} rounds {rounds_done(d)}/{MAX_ROUNDS}  base {m['base'][:10]}  "
+                  f"{m['created']}  {Path(m['repo']).name}")
+
+
+def cmd_rm(a):
+    d = task_dir(a.task, must_exist=False)
+    if not d.exists():
+        die(f"no such task: {a.task}")
+    if WORK.resolve() not in d.resolve().parents:
+        die("refusing to remove a folder outside the work area")
+    shutil.rmtree(d)
+    print(f"removed {d}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="flash", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("selfcheck")
+    s.add_argument("--probe", action="store_true", help="also ask Flash to test the fence from inside")
+    s.set_defaults(fn=cmd_selfcheck)
+
+    s = sub.add_parser("new")
+    s.add_argument("task")
+    s.add_argument("repo")
+    s.add_argument("--ref", default="HEAD")
+    s.add_argument("--no-install", action="store_true")
+    s.set_defaults(fn=cmd_new)
+
+    s = sub.add_parser("run")
+    s.add_argument("task")
+    s.add_argument("brief")
+    s.add_argument("--minutes", type=int, default=20)
+    s.add_argument("--model", default=MODEL)
+    s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("apply")
+    s.add_argument("task")
+    s.add_argument("--round", type=int)
+    s.add_argument("--allow-dirty", action="store_true")
+    s.set_defaults(fn=cmd_apply)
+
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("rm")
+    s.add_argument("task")
+    s.set_defaults(fn=cmd_rm)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
