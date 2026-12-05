@@ -10,6 +10,7 @@ import importlib.machinery
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -101,6 +102,27 @@ def make_task(name, brief_text, files=None):
     rc, out, err = run([PY, HELPER, "new", name, repo, "--no-install"], base, env)
     if rc != 0:
         raise SystemExit(f"flash new failed for {name}\n{out}\n{err}")
+    return {"base": base, "repo": repo, "brief": brief, "env": env,
+            "prompt": os.path.join(base, "prompt.txt")}
+
+
+def make_sibling(first, name, brief_text):
+    """A second task in the first task's FLASH_WORK, for folder-name checks."""
+    base = os.path.join(T, "case-" + name)
+    repo = os.path.join(base, "repo")
+    os.makedirs(repo)
+    git(["init", "-q"], repo)
+    write(os.path.join(repo, "a.txt"), "hello\n")
+    git(["add", "-A"], repo)
+    git(["-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "commit", "-q", "-m", "one"], repo)
+    brief = os.path.join(base, "brief.md")
+    write(brief, brief_text)
+    env = dict(first["env"])
+    env["STUB_PROMPT_OUT"] = os.path.join(base, "prompt.txt")
+    rc, out, err = run([PY, HELPER, "new", name, repo, "--no-install"], base, env)
+    if rc != 0:
+        raise SystemExit(f"flash new failed for sibling {name}\n{out}\n{err}")
     return {"base": base, "repo": repo, "brief": brief, "env": env,
             "prompt": os.path.join(base, "prompt.txt")}
 
@@ -693,6 +715,132 @@ check("sweep: nothing to sweep prints nothing",
       and rec.get("swept") == 0 and rec.get("survivors") == [],
       f"exit {rc}\nrecord: {rec}\nstdout:\n{out}\nstderr:\n{err}")
 
+# A process that double forks away from the stub, lands in the clone and
+# leaves a pid file before sleeping.
+LEAVE_CODE = "\n".join([
+    "import os, sys, time",
+    "clone = sys.argv[1]",
+    "pid = os.fork()",
+    "if pid == 0:",
+    "    os.setsid()",
+    "    pid2 = os.fork()",
+    "    if pid2 == 0:",
+    "        os.chdir(clone)",
+    "        with open(os.path.join(clone, 'left.pid'), 'w') as f:",
+    "            f.write(str(os.getpid()))",
+    "        time.sleep(300)",
+    "    else:",
+    "        os._exit(0)",
+    "else:",
+    "    for _ in range(200):",
+    "        if os.path.exists(os.path.join(clone, 'left.pid')):",
+    "            break",
+    "        time.sleep(0.05)",
+]) + "\n"
+LEAVE_SCRIPT = os.path.join(T, "leave-bg.py")
+write(LEAVE_SCRIPT, LEAVE_CODE)
+
+task = make_task("sw4", FULL)
+clone = os.path.join(work_dir(task, "sw4"), "repo")
+rc, out, err = flash(
+    task, ["sw4", task["brief"]],
+    {"STUB_ACTION": "%s %s %s" % (shlex.quote(PY), shlex.quote(LEAVE_SCRIPT),
+                                  shlex.quote(clone)),
+     "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+left_path = os.path.join(clone, "left.pid")
+left_pid = int(read(left_path).strip()) if os.path.exists(left_path) else None
+end = time.time() + 5
+while left_pid is not None and pid_alive(left_pid) and time.time() < end:
+    time.sleep(0.05)
+left_alive = pid_alive(left_pid) if left_pid is not None else True
+if left_alive and left_pid is not None:
+    try:
+        os.kill(left_pid, 9)
+    except OSError:
+        pass
+rec = record(task, "sw4")
+check("sweep: a backgrounded process left in the clone is killed",
+      left_pid is not None and not left_alive and rec.get("stragglers", 0) >= 1,
+      f"exit {rc}\npid: {left_pid}, alive: {left_alive}\nrecord: {rec}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("sw5", FULL)
+clone = os.path.join(work_dir(task, "sw5"), "repo")
+other = os.path.join(T, "elsewhere-sw5")
+os.makedirs(other)
+outside = subprocess.Popen(
+    [PY, "-c", "import time; time.sleep(300)", clone],
+    cwd=other, stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True)
+rc, out, err = flash(task, ["sw5", task["brief"]],
+                     {"STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+outside_alive = outside.poll() is None
+try:
+    os.killpg(outside.pid, 9)
+except OSError:
+    pass
+outside.wait()
+rec = record(task, "sw5")
+check("sweep: a process outside the task folder is untouched",
+      rc == 0 and outside_alive and rec.get("stragglers") == 0,
+      f"exit {rc}\nalive: {outside_alive}\nrecord: {rec}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("ab", FULL)
+sibling = make_sibling(task, "ab-2", FULL)
+clone2 = os.path.join(work_dir(task, "ab-2"), "repo")
+longer = subprocess.Popen(
+    [PY, "-c", "import time; time.sleep(300)", clone2],
+    cwd=clone2, stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True)
+rc, out, err = flash(task, ["ab", task["brief"]],
+                     {"STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+longer_alive = longer.poll() is None
+try:
+    os.killpg(longer.pid, 9)
+except OSError:
+    pass
+longer.wait()
+rec = record(task, "ab")
+check("sweep: another task with a longer name is untouched",
+      rc == 0 and longer_alive and rec.get("stragglers") == 0,
+      f"exit {rc}\nalive: {longer_alive}\nrecord: {rec}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+parent = os.getppid()
+candidates = flash_helper.stragglers([ROOT])
+check("sweep: the helper's parents are never candidates",
+      os.getpid() not in candidates and parent not in candidates,
+      f"self: {os.getpid()}, parent: {parent}, candidates: {candidates}")
+
+task = make_task("rm1", FULL)
+clone = os.path.join(work_dir(task, "rm1"), "repo")
+started_path = os.path.join(T, "rm1-started")
+in_clone = subprocess.Popen(
+    [PY, "-c", "import pathlib, sys, time; "
+               "pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(300)",
+     started_path],
+    cwd=clone, stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True)
+wait_for(started_path)
+rc, out, err = run([PY, HELPER, "rm", "rm1"], task["base"], task["env"])
+try:
+    in_clone.wait(timeout=5)
+    rm_gone = True
+except subprocess.TimeoutExpired:
+    rm_gone = False
+    try:
+        os.killpg(in_clone.pid, 9)
+    except OSError:
+        pass
+    in_clone.wait()
+check("rm: a process left in the task folder is killed",
+      rc == 0 and rm_gone and not os.path.exists(work_dir(task, "rm1")),
+      f"exit {rc}\ngone: {rm_gone}\nstdout:\n{out}\nstderr:\n{err}")
+
 task = make_task("sa1", FULL)
 env = dict(task["env"])
 env["FLASH_OPENCODE"] = STUB
@@ -725,6 +873,36 @@ cfg = json.loads(read(cfg_path)) if os.path.exists(cfg_path) else {}
 check("deny: clerk is refused",
       cfg.get("permission", {}).get("bash", {}).get("clerk *") == "deny",
       f"exit {rc}\nconfig: {cfg}\nstdout:\n{out}\nstderr:\n{err}")
+
+# ------------------------------------------ opencode's own risky features
+CFG_ACTION = "printf '%s' \"$OPENCODE_CONFIG_CONTENT\" > cfg.json"
+task = make_task("y2", FULL)
+rc, out, err = flash(task, ["y2", task["brief"]],
+                     {"STUB_ACTION": CFG_ACTION,
+                      "STUB_SAYS": "FLASH REPORT\nSTATUS: DONE\n"})
+cfg_path = os.path.join(work_dir(task, "y2"), "repo", "cfg.json")
+code_cfg = json.loads(read(cfg_path)) if os.path.exists(cfg_path) else {}
+
+task = make_task("y3", NO_SECTIONS)
+rc2, out2, err2 = flash(task, ["--research", "y3", task["brief"]],
+                        {"STUB_ACTION": CFG_ACTION,
+                         "STUB_SAYS": "RESEARCH REPORT\nANSWER: forty-two\n"})
+cfg_path = os.path.join(work_dir(task, "y3"), "repo", "cfg.json")
+research_cfg = json.loads(read(cfg_path)) if os.path.exists(cfg_path) else {}
+
+check("config: share, formatters and language servers are off",
+      all(c.get("share") == "disabled" and c.get("formatter") is False
+          and c.get("lsp") is False for c in (code_cfg, research_cfg)),
+      f"code: {code_cfg}\nresearch: {research_cfg}\n"
+      f"stdout:\n{out}\n{out2}\nstderr:\n{err}\n{err2}")
+check("config: a code round denies opencode's web tools",
+      code_cfg.get("permission", {}).get("webfetch") == "deny"
+      and code_cfg.get("permission", {}).get("websearch") == "deny",
+      f"config: {code_cfg}\nstdout:\n{out}\nstderr:\n{err}")
+check("config: a research round keeps opencode's web tools",
+      "webfetch" not in research_cfg.get("permission", {})
+      and "websearch" not in research_cfg.get("permission", {}),
+      f"config: {research_cfg}\nstdout:\n{out2}\nstderr:\n{err2}")
 
 shutil.rmtree(T, ignore_errors=True)
 

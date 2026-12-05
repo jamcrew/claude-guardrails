@@ -119,9 +119,25 @@ def fence_files(d):
     )
 
 
-def flash_env(d):
+def flash_env(d, research=False):
     """The environment Flash's process gets: no tokens, no GitHub, no git credentials."""
     fence_files(d)
+    config = {
+        # A round's work stays local: no public share link, and no formatter or
+        # language server running project code outside the round's report.
+        "share": "disabled",
+        "formatter": False,
+        "lsp": False,
+        "permission": {
+            "bash": {"*": "allow", **{p: "deny" for p in DENY_BASH}},
+            "external_directory": "deny",
+        },
+    }
+    if not research:
+        # Research needs the web; a code round does not, so opencode's own web
+        # tools are off there.
+        config["permission"]["webfetch"] = "deny"
+        config["permission"]["websearch"] = "deny"
     env = {k: v for k, v in os.environ.items() if not SECRETISH.search(k)}
     env.pop("SSH_AUTH_SOCK", None)
     env["PATH"] = f"{Path(OPENCODE).parent}:{env.get('PATH', '/usr/bin:/bin')}"
@@ -141,12 +157,7 @@ def flash_env(d):
         # An instruction file in a folder above the clone, such as the owner's
         # ~/AGENTS.md in the home folder, would otherwise be loaded as well.
         "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-        "OPENCODE_CONFIG_CONTENT": json.dumps({
-            "permission": {
-                "bash": {"*": "allow", **{p: "deny" for p in DENY_BASH}},
-                "external_directory": "deny",
-            }
-        }),
+        "OPENCODE_CONFIG_CONTENT": json.dumps(config),
     })
     return env
 
@@ -275,6 +286,70 @@ def run_limited(argv, cwd, env, minutes, log_path):
             if pid not in (0, 1, os.getpid())
             and pid in table and table[pid][1] == lstart)
     return p.returncode, timed_out, time.time() - started, len(killed), survivors
+
+
+def stragglers(roots):
+    """Pids of this user's processes living in one of these folders.
+
+    A process matches when its working folder or program path equals a root
+    or lies under it by whole path, so a folder ab never claims ab-2.
+    """
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-nP", "-F", "pn",
+                            "-u", str(os.getuid()), "-a", "-d", "cwd,txt"],
+                           capture_output=True, text=True)
+    except OSError:
+        return []
+    if r.returncode != 0:
+        return []
+    roots = [os.path.realpath(root) for root in roots]
+    found, pid = set(), None
+    for line in r.stdout.splitlines():
+        if line.startswith("p"):
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                pid = None
+        elif line.startswith("n") and pid is not None:
+            path = line[1:]
+            if any(path == root or path.startswith(root + "/") for root in roots):
+                found.add(pid)
+    # This helper and every process above it must survive its own sweep.
+    ps = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True)
+    parents = {}
+    if ps.returncode == 0:
+        for line in ps.stdout.splitlines():
+            parts = line.split()
+            if len(parts) != 2:
+                continue
+            try:
+                parents[int(parts[0])] = int(parts[1])
+            except ValueError:
+                continue
+    cur, keep = os.getpid(), set()
+    while cur > 1 and cur not in keep:
+        keep.add(cur)
+        cur = parents.get(cur, 1)
+    keep.update((0, 1))
+    return sorted(found - keep)
+
+
+def kill_stragglers(roots):
+    """SIGKILL whatever is left in these folders; return how many were killed."""
+    killed = set()
+    for _ in range(5):
+        pids = stragglers(roots)
+        if not pids:
+            break
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            else:
+                killed.add(pid)
+        time.sleep(0.2)
+    return len(killed)
 
 
 def allowed_files(brief_text):
@@ -655,9 +730,13 @@ def _run_round(a, d):
         minutes = float(test_seconds) / 60
     print(f"round {n} of {MAX_ROUNDS} for {a.task}: Flash has {a.minutes} minutes", flush=True)
     started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    root = os.path.realpath(d)
     code, timed_out, secs, swept, survivors = run_limited(
         [OPENCODE, "run", "--standalone", "--archived", "--auto", "-m", a.model, prompt],
-        clone, flash_env(d), minutes, log)
+        clone, flash_env(d, research=a.research), minutes, log)
+    # The pid trace misses a process that left its chain before a sample; this
+    # catches whatever the round left living in the task folder itself.
+    left_killed = kill_stragglers([root])
 
     git(["add", "-A"], clone)
     patch = git(["diff", "--cached", "--binary", meta["base"]], clone, binary=True).stdout
@@ -735,6 +814,8 @@ def _run_round(a, d):
         print(f"finished in {secs / 60:.1f} minutes, exit {code}")
     if swept > 0:
         print(f"swept {swept} leftover process(es)")
+    if left_killed > 0:
+        print(f"swept {left_killed} process(es) left in the task folder")
     if survivors:
         print("STILL ALIVE after the sweep: " + " ".join(str(pid) for pid in survivors))
     print(f"log    {log}")
@@ -764,6 +845,7 @@ def _run_round(a, d):
         "seconds": int(round(secs)),
         "minutes_allowed": a.minutes,
         "swept": swept,
+        "stragglers": left_killed,
         "survivors": survivors,
         "model": a.model,
         "research": research,
@@ -870,6 +952,9 @@ def cmd_rm(a):
         die(f"{a.task} has a run in progress (pid {pid}); stop it first")
     if WORK.resolve() not in d.resolve().parents:
         die("refusing to remove a folder outside the work area")
+    left_killed = kill_stragglers([os.path.realpath(d)])
+    if left_killed > 0:
+        print(f"swept {left_killed} process(es) left in the task folder")
     shutil.rmtree(d)
     print(f"removed {d}")
 
