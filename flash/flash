@@ -21,12 +21,14 @@ repo. Clones, logs and patches live in ~/.flash/work/<task>/.
 """
 import argparse
 import datetime
+import fcntl
 import fnmatch
 import json
 import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -37,8 +39,10 @@ HOME = Path.home()
 DESK = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("FLASH_WORK", HOME / ".flash" / "work"))
 OPENCODE = os.environ.get("FLASH_OPENCODE", str(HOME / ".opencode" / "bin" / "opencode"))
+OPENCODE_DB = os.environ.get("FLASH_OPENCODE_DB", str(HOME / ".local" / "share" / "opencode" / "opencode.db"))
 MODEL = "opencode-go/deepseek-v4.1-flash"
 MAX_ROUNDS = 3  # the first run plus two fix rounds; after that the task goes to Opus
+SWITCH_SECONDS = float(os.environ.get("FLASH_SWITCH_SECONDS", "60"))
 FENCE_WORD = "FENCE-ISOLATED-7Q"  # the self-check's proof that the fence's notes were loaded
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,60}$")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -660,11 +664,108 @@ def cmd_try(a):
     sys.exit(code)
 
 
+def opencode_accounts():
+    """The saved OpenCode accounts, oldest first: id, label, active. Never the value."""
+    try:
+        con = sqlite3.connect(Path(OPENCODE_DB).expanduser().resolve().as_uri() + "?mode=ro",
+                              uri=True, timeout=5)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = con.execute(
+            "select id, label, active from credential where integration_id = 'opencode' "
+            "order by time_created").fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    return [{"id": i, "label": l, "active": bool(a)} for i, l, a in rows]
+
+
+def active_account(accounts=None):
+    """The account OpenCode is using, or None."""
+    rows = opencode_accounts() if accounts is None else accounts
+    for row in rows:
+        if row["active"]:
+            return row
+    return None
+
+
+def hit_limit(text):
+    """Whether a round's log says the account is out of usage or rate limited."""
+    low = text.lower()
+    return "usage limit reached" in low or "rate limit" in low
+
+
+def account_tried(tried, account):
+    """Whether this run already found this account at its limit."""
+    return any(x["id"] == account["id"] for x in tried)
+
+
 def cmd_run(a):
     d = task_dir(a.task)
     lock = take_lock(d, a.task)
     try:
-        _run_round(a, d)
+        # The accounts this run found at their limit, in the order it met them.
+        tried = []
+        while True:
+            started = active_account()
+            code, dead_at_limit = _run_round(a, d)
+            if not dead_at_limit:
+                sys.exit(code)
+            accounts = opencode_accounts()
+            if not accounts:
+                # The store cannot be read: no failover, the old dead round exit.
+                sys.exit(4)
+            if len(accounts) < 2:
+                print("no other OpenCode account to switch to", flush=True)
+                sys.exit(4)
+            if started and not account_tried(tried, started):
+                tried.append(started)
+            old = started["label"] if started else "none"
+            n = rounds_done(d) + 1
+            # One run switches at a time; another run may have moved the
+            # active account the moment this round came back.
+            with open(WORK / "account.lock", "a") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                try:
+                    accounts = opencode_accounts()
+                    now = active_account(accounts)
+                    if now and not account_tried(tried, now):
+                        print(f"account {old} is at its limit; {now['label']} is already "
+                              f"active; running round {n} again", flush=True)
+                        tried.append(now)
+                        continue
+                    untried = [x for x in accounts if not account_tried(tried, x)]
+                    if not untried:
+                        print("every OpenCode account is at its limit (tried: "
+                              + ", ".join(x["label"] for x in tried) + ")", flush=True)
+                        sys.exit(4)
+                    target = untried[0]
+                    try:
+                        r = subprocess.run(
+                            [OPENCODE, "auth", "switch", "opencode", target["id"],
+                             "--standalone"],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            timeout=SWITCH_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        print(f"could not switch to {target['label']}: timed out after "
+                              f"{SWITCH_SECONDS:g} s", flush=True)
+                        sys.exit(4)
+                    except OSError as exc:
+                        print(f"could not switch to {target['label']}: {exc}", flush=True)
+                        sys.exit(4)
+                    after = active_account()
+                    if r.returncode != 0 or after is None or after["id"] != target["id"]:
+                        said = (r.stderr or r.stdout).strip().splitlines()
+                        reason = said[-1] if said else "the account is still not active"
+                        print(f"could not switch to {target['label']}: {reason}", flush=True)
+                        sys.exit(4)
+                    print(f"account {old} is at its limit; switched to {target['label']}; "
+                          f"running round {n} again", flush=True)
+                    tried.append(target)
+                finally:
+                    fcntl.flock(holder, fcntl.LOCK_UN)
     finally:
         drop_lock(lock)
 
@@ -728,7 +829,11 @@ def _run_round(a, d):
     if test_seconds:
         # Tests only: the time limit in seconds, so a timeout can be tried without waiting minutes.
         minutes = float(test_seconds) / 60
-    print(f"round {n} of {MAX_ROUNDS} for {a.task}: Flash has {a.minutes} minutes", flush=True)
+    line = f"round {n} of {MAX_ROUNDS} for {a.task}: Flash has {a.minutes} minutes"
+    account = active_account()
+    if account:
+        line += f" (account {account['label']})"
+    print(line, flush=True)
     started = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     root = os.path.realpath(d)
     code, timed_out, secs, swept, survivors = run_limited(
@@ -870,12 +975,13 @@ def _run_round(a, d):
             except FileNotFoundError:
                 pass
         print("\nthis round did not count: the model left no work and no report")
-        if "Rate limit" in text or "rate limit" in text:
+        limited = hit_limit(text)
+        if limited:
             print("it looks rate limited: wait, then run it again")
-        sys.exit(4)
+        return 4, limited
     if n == MAX_ROUNDS:
         print("\nThat was the last fix round. If this is not right, the task goes to Opus.")
-    sys.exit({"ok": 0, "outside": 2, "timed_out": 3, "no_report": 3}[outcome])
+    return {"ok": 0, "outside": 2, "timed_out": 3, "no_report": 3}[outcome], False
 
 
 def cmd_apply(a):

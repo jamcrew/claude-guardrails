@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -63,19 +64,73 @@ def git(args, cwd):
 
 
 # The stub stands in for opencode: it saves the prompt, then does what the
-# STUB_ACTION snippet says, then prints STUB_SAYS.
+# STUB_ACTION snippet says, then prints STUB_SAYS. A round whose active account
+# is listed in STUB_LIMITED prints the weekly usage limit instead of a report.
+# STUB_ACTION runs before the limit check so one test can stand in for another
+# run switching the account at the same moment. On `auth switch` it logs the
+# account id, then the whole argument list when STUB_SWITCH_ARGS is set, waits
+# STUB_SWITCH_SLEEP seconds, and makes that row the active one.
 STUB = os.path.join(T, "stub.sh")
 write(STUB, """#!/bin/sh
 if [ "${1:-}" = "run" ]; then
+  active="$(sqlite3 "$FLASH_OPENCODE_DB" "select id from credential where \\
+integration_id='opencode' and active=1 order by time_created limit 1" 2>/dev/null)"
   for last in "$@"; do :; done
   printf '%s' "$last" > "$STUB_PROMPT_OUT"
   if [ -n "${STUB_ACTION:-}" ]; then sh -c "$STUB_ACTION"; fi
+  if [ -n "$active" ] && [ -n "${STUB_LIMITED:-}" ]; then
+    case ",$STUB_LIMITED," in
+      *",$active,"*)
+        printf '%s' 'Error: usage limit reached for this account. Add extra usage or wait for the week to reset.'
+        exit 0
+        ;;
+    esac
+  fi
   if [ -n "${STUB_SAYS:-}" ]; then printf '%s' "$STUB_SAYS"; fi
+  exit 0
+fi
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "switch" ] && [ "${3:-}" = "opencode" ]; then
+  if [ -n "${STUB_SWITCH_LOG:-}" ]; then printf '%s\\n' "$4" >> "$STUB_SWITCH_LOG"; fi
+  if [ -n "${STUB_SWITCH_ARGS:-}" ]; then printf '%s\\n' "$*" >> "$STUB_SWITCH_ARGS"; fi
+  sleep "${STUB_SWITCH_SLEEP:-0}"
+  sqlite3 "$FLASH_OPENCODE_DB" "update credential set active = case when \\
+id = '$4' then 1 else 0 end where integration_id = 'opencode'"
   exit 0
 fi
 exit 0
 """)
 os.chmod(STUB, 0o755)
+
+
+def make_accounts(path, rows):
+    """A stand-in for opencode's credential store.
+
+    rows are (id, label, active, time_created), with the columns OpenCode
+    writes. The value column holds a dummy: no test ever reads a real secret.
+    """
+    con = sqlite3.connect(path)
+    con.execute(
+        "create table credential (id text, integration_id text, label text, "
+        "value text, connector_id text, method_id text, active integer, "
+        "time_created integer, time_updated integer)")
+    for cid, label, active, created in rows:
+        con.execute(
+            "insert into credential (id, integration_id, label, value, connector_id, "
+            "method_id, active, time_created, time_updated) "
+            "values (?, 'opencode', ?, 'dummy-secret', 'connector', 'method', ?, ?, ?)",
+            (cid, label, active, created, created))
+    con.commit()
+    con.close()
+
+
+def active_labels(path):
+    """The labels of the accounts the store marks active."""
+    con = sqlite3.connect(path)
+    try:
+        return [row[0] for row in con.execute(
+            "select label from credential where integration_id = 'opencode' and active = 1")]
+    finally:
+        con.close()
 
 
 def make_task(name, brief_text, files=None):
@@ -97,6 +152,9 @@ def make_task(name, brief_text, files=None):
     env = {
         "FLASH_WORK": work,
         "FLASH_OPENCODE": STUB,
+        # Never the owner's real store: a path that does not exist reads as no
+        # accounts at all, so a test that cares makes its own with make_accounts.
+        "FLASH_OPENCODE_DB": os.path.join(base, "no-opencode.db"),
         "STUB_PROMPT_OUT": os.path.join(base, "prompt.txt"),
     }
     rc, out, err = run([PY, HELPER, "new", name, repo, "--no-install"], base, env)
@@ -343,6 +401,129 @@ rc, out, err = flash(task, ["d6", task["brief"]], {"STUB_SAYS": "Rate limit exce
 check("dead: a rate limited log says so",
       rc == 4 and "rate limited" in out,
       f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+# ------------------------------------------------------------- the failover
+def failover_env(task, accounts, limited=None, switch_log=None):
+    """The env for a failover case: its own store, and where switches are logged."""
+    store = os.path.join(task["base"], "opencode.db")
+    make_accounts(store, accounts)
+    log = switch_log or os.path.join(task["base"], "switch.log")
+    if not os.path.exists(log):
+        write(log, "")
+    env = {"FLASH_OPENCODE_DB": store, "STUB_SWITCH_LOG": log}
+    if limited is not None:
+        env["STUB_LIMITED"] = limited
+    return env, store, log
+
+
+task = make_task("f1", FULL)
+env, store, switch_log = failover_env(
+    task, [("row-a", "A", 1, 10), ("row-b", "B", 0, 20)], limited="row-a")
+rc, out, err = flash(task, ["f1", task["brief"]],
+                     dict(env, STUB_SAYS="FLASH REPORT\nSTATUS: DONE\n"))
+work = work_dir(task, "f1")
+names = os.listdir(work)
+dead_records = [x for x in names if x.startswith("dead-1-") and x.endswith(".json")]
+check("failover: a usage limit switches to the next account and runs again",
+      rc == 0 and "switched to B" in out
+      and active_labels(store) == ["B"]
+      and read(switch_log).split() == ["row-b"]
+      and os.path.exists(os.path.join(work, "round-1.json"))
+      and len(dead_records) == 1,
+      f"exit {rc}\nactive: {active_labels(store)}\n"
+      f"switch log: {read(switch_log).split()}\nfiles: {names}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f2", FULL)
+env, store, switch_log = failover_env(
+    task, [("row-a", "A", 1, 10), ("row-b", "B", 0, 20)], limited="row-a,row-b")
+rc, out, err = flash(task, ["f2", task["brief"]], env)
+check("failover: every account at its limit exits 4",
+      rc == 4 and "every OpenCode account is at its limit (tried: A, B)" in out,
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f3", FULL)
+env, store, switch_log = failover_env(
+    task, [("row-a", "A", 1, 10)], limited="row-a")
+rc, out, err = flash(task, ["f3", task["brief"]], env)
+check("failover: one account only keeps the old exit",
+      rc == 4 and "no other OpenCode account to switch to" in out
+      and "rate limited" in out and read(switch_log) == "",
+      f"exit {rc}\nswitch log: {read(switch_log)!r}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f4", FULL)
+env, store, switch_log = failover_env(
+    task, [("row-a", "A", 1, 10), ("row-b", "B", 0, 20)])
+rc, out, err = flash(task, ["f4", task["brief"]], env)
+check("failover: a dead round without a limit does not switch",
+      rc == 4 and active_labels(store) == ["A"] and read(switch_log) == "",
+      f"exit {rc}\nactive: {active_labels(store)}\n"
+      f"switch log: {read(switch_log)!r}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f5", FULL)
+env, store, switch_log = failover_env(
+    task, [("row-a", "A", 1, 10), ("row-b", "B", 0, 20)], limited="row-a")
+rc, out, err = flash(
+    task, ["f5", task["brief"]],
+    dict(env, STUB_SAYS="FLASH REPORT\nSTATUS: DONE\n",
+         STUB_ACTION="sqlite3 %s \"update credential set active = case when "
+                     "id = 'row-b' then 1 else 0 end where "
+                     "integration_id = 'opencode'\"" % shlex.quote(store)))
+check("failover: an account another run switched to is used without switching",
+      rc == 0 and "B is already active" in out and read(switch_log) == "",
+      f"exit {rc}\nactive: {active_labels(store)}\n"
+      f"switch log: {read(switch_log)!r}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f6", FULL)
+env, store, switch_log = failover_env(task, [("row-a", "A", 1, 10)])
+rc, out, err = flash(task, ["f6", task["brief"]],
+                     dict(env, STUB_SAYS="FLASH REPORT\nSTATUS: DONE\n"))
+check("failover: the round line names the account",
+      rc == 0 and "(account A)" in out,
+      f"exit {rc}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f7", FULL)
+not_a_store = os.path.join(task["base"], "not-a-store.db")
+switch_log = os.path.join(task["base"], "switch.log")
+write(not_a_store, "this file is not a SQLite database\n")
+write(switch_log, "")
+rc, out, err = flash(task, ["f7", task["brief"]],
+                     {"FLASH_OPENCODE_DB": not_a_store,
+                      "STUB_SWITCH_LOG": switch_log,
+                      "STUB_SAYS": "Rate limit exceeded\n"})
+check("failover: an unreadable store means no failover",
+      rc == 4 and "rate limited" in out and "Traceback" not in err
+      and read(switch_log) == "",
+      f"exit {rc}\nswitch log: {read(switch_log)!r}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f8", FULL)
+env, store, switch_log = failover_env(
+    task, [("row-a", "A", 1, 10), ("row-b", "B", 0, 20)], limited="row-a")
+switch_args = os.path.join(task["base"], "switch-args.log")
+write(switch_args, "")
+rc, out, err = flash(task, ["f8", task["brief"]],
+                     dict(env, STUB_SAYS="FLASH REPORT\nSTATUS: DONE\n",
+                          STUB_SWITCH_ARGS=switch_args))
+arg_lines = read(switch_args).splitlines()
+check("failover: the switch runs standalone",
+      rc == 0 and len(arg_lines) == 1
+      and "--standalone" in arg_lines[0] and "row-b" in arg_lines[0],
+      f"exit {rc}\nswitch args: {arg_lines}\nstdout:\n{out}\nstderr:\n{err}")
+
+task = make_task("f9", FULL)
+env, store, switch_log = failover_env(
+    task, [("row-a", "A", 1, 10), ("row-b", "B", 0, 20)], limited="row-a")
+started = time.time()
+rc, out, err = flash(task, ["f9", task["brief"]],
+                     dict(env, STUB_SWITCH_SLEEP="5", FLASH_SWITCH_SECONDS="1"))
+elapsed = time.time() - started
+check("failover: a switch that hangs is stopped and exits 4",
+      rc == 4 and "could not switch to B: timed out after 1" in out
+      and active_labels(store) == ["A"] and elapsed < 15,
+      f"exit {rc}, {elapsed:.1f}s\nactive: {active_labels(store)}\n"
+      f"stdout:\n{out}\nstderr:\n{err}")
 
 # ------------------------------------------------------------------ lock
 task = make_task("l1", FULL)
@@ -857,6 +1038,7 @@ check("standalone: opencode run without --standalone is refused",
 # --------------------------------------------------------------- selfcheck
 rc, out, err = run([PY, HELPER, "selfcheck"], T,
                    {"FLASH_OPENCODE": "/nonexistent/opencode",
+                    "FLASH_OPENCODE_DB": os.path.join(T, "selfcheck-opencode.db"),
                     "FLASH_WORK": os.path.join(T, "selfcheck-work")})
 check("selfcheck: a missing opencode fails without a traceback",
       rc != 0 and re.search(r"^  FAIL .*opencode", out, re.M) is not None
