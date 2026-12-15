@@ -20,6 +20,9 @@ What it does, on Write, Edit, MultiEdit and NotebookEdit:
   diff and may finish by hand after two failed Flash rounds, saying so.
 - Scratch places are allowed: the session's scratchpad, /tmp, /private/tmp,
   /var/folders. Docs, notes, config and data files are allowed anywhere.
+- Paths are judged by their real path; protected and scratch paths ignore case
+  on a Mac; an extensionless file directly under bin/, scripts/ or tools/ in a
+  git work tree is code.
 - For an agent whose call cannot be judged, the guard fails closed.
 Each refusal is logged to ~/.claude/flash-guard.log.
 To switch it off: remove the hook in /hooks, or create ~/.claude/flash-guard.off.
@@ -35,6 +38,8 @@ CODE = {
     "zsh", "bash", "rb", "php", "cs", "css", "scss", "html", "vue", "svelte",
     "sql", "lua", "uc", "metal", "dart", "scala", "ex", "exs", "pl",
     "astro", "mdx", "yml", "yaml", "toml", "tf", "proto", "graphql",
+    "pbxproj", "xcconfig", "entitlements", "xcstrings", "storyboard", "xib",
+    "less", "sass", "gradle", "ps1", "fish", "nix",
 }
 CODE_NAMES = {"Dockerfile", "Makefile", "Justfile", "Containerfile"}
 BUILD_NAMES = {
@@ -44,6 +49,7 @@ BUILD_NAMES = {
 }
 WORKFLOWS = "/.github/workflows/"
 SCRATCH = ("/tmp/", "/private/tmp/", "/private/var/folders/", "/var/folders/")
+FOLD_CASE = sys.platform == "darwin"
 
 PROTECTED_REASON = (
     "Refused: agents do not change the harness (settings, hooks, rules). "
@@ -72,6 +78,10 @@ def claude_dir():
             or os.path.expanduser("~/.claude"))
 
 
+def fold(path):
+    return path.lower() if FOLD_CASE else path
+
+
 def protected_entries():
     home = os.path.expanduser("~")
     cdir = os.path.join(home, ".claude")
@@ -96,15 +106,15 @@ def is_protected(path):
     if not path:
         return False
     try:
-        real = os.path.realpath(os.path.expanduser(path))
+        real = fold(os.path.realpath(os.path.expanduser(path)))
     except Exception:
         return False
     files, dirs = protected_entries()
     for f in files:
-        if real == os.path.realpath(os.path.expanduser(f)):
+        if real == fold(os.path.realpath(os.path.expanduser(f))):
             return True
     for d in dirs:
-        rd = os.path.realpath(os.path.expanduser(d))
+        rd = fold(os.path.realpath(os.path.expanduser(d)))
         if real == rd or real.startswith(rd + os.sep):
             return True
     return False
@@ -113,36 +123,46 @@ def is_protected(path):
 def in_scratch(path, scratchpad):
     if not path:
         return False
-    expanded = os.path.expanduser(path)
     try:
-        real = os.path.realpath(expanded)
+        real = fold(os.path.realpath(os.path.expanduser(path)))
     except Exception:
-        real = expanded
-    for raw in (expanded, real):
-        for s in SCRATCH:
-            if raw.startswith(s) or raw.rstrip("/") == s.rstrip("/"):
-                return True
+        return False
+    roots = [fold(os.path.realpath(s)) for s in SCRATCH]
     if scratchpad:
-        sp = os.path.realpath(os.path.expanduser(scratchpad))
-        if real == sp or real.startswith(sp + os.sep):
-            return True
-        sp_raw = os.path.expanduser(scratchpad)
-        if expanded == sp_raw or expanded.startswith(sp_raw + os.sep):
+        roots.append(fold(os.path.realpath(os.path.expanduser(scratchpad))))
+    for root in roots:
+        if real == root or real.startswith(root + os.sep):
             return True
     return False
 
 
+def code_name(p, expanded):
+    base = os.path.basename(p)
+    if base.lower() in {n.lower() for n in CODE_NAMES | BUILD_NAMES}:
+        return True
+    if WORKFLOWS in p.lower():
+        return True
+    if "." in base:
+        return base.rsplit(".", 1)[-1].lower() in CODE
+    if expanded.endswith("/") or os.path.isdir(p):
+        return False
+    parent = os.path.dirname(p)
+    if os.path.basename(parent).lower() not in ("bin", "scripts", "tools"):
+        return False
+    d = parent
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return True
+        up = os.path.dirname(d)
+        if up == d:
+            return False
+        d = up
+
+
 def is_code_path(path):
     expanded = os.path.expanduser(path).replace("\\", "/")
-    base = os.path.basename(expanded)
-    if base in CODE_NAMES or base in BUILD_NAMES:
-        return True
-    probe = expanded if expanded.startswith("/") else "/" + expanded
-    if WORKFLOWS in probe:
-        return True
-    if "." not in base:
-        return False
-    return base.rsplit(".", 1)[-1].lower() in CODE
+    return (code_name(os.path.abspath(expanded), expanded)
+            or code_name(os.path.realpath(expanded), expanded))
 
 
 def log_refusal(d, path):

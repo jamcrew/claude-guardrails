@@ -583,7 +583,7 @@ try:
         ("PreToolUse", "Write|Edit|MultiEdit|NotebookEdit",
          '"$HOME/.claude/guardrails/python3" '
          '"$HOME/.claude/guardrails/hooks/code-guard.py"', 10),
-        ("PreToolUse", "Bash",
+        ("PreToolUse", "Bash|Monitor",
          '"$HOME/.claude/guardrails/python3" '
          '"$HOME/.claude/guardrails/hooks/bash-guard.py"', 10),
         ("SubagentStart", None,
@@ -719,6 +719,31 @@ try:
     check("install: the four guard hooks are present",
           all(p in hook_pairs(settings2) for p in want),
           repr(hook_pairs(settings2)))
+
+    # -------------------------------- a Bash-only guard entry becomes Bash|Monitor
+    home_monitor = os.path.join(T, "home-bash-monitor")
+    write(os.path.join(home_monitor, ".claude", "settings.json"), json.dumps({
+        "hooks": {
+            "PreToolUse": [
+                {"matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [
+                    {"type": "command", "command": want[0][2],
+                     "timeout": 10}]},
+                {"matcher": "Bash", "hooks": [
+                    {"type": "command", "command": want[1][2],
+                     "timeout": 10}]},
+            ],
+        },
+    }, indent=2) + "\n")
+    code, out, err = install(home_monitor)
+    pairs_monitor = hook_pairs(load_settings(home_monitor))
+    check("install: a Bash-only guard entry becomes Bash|Monitor",
+          code == 0
+          and pairs_monitor.count(
+              ("PreToolUse", "Bash|Monitor", want[1][2], 10)) == 1
+          and not any(p[1] == "Bash" and p[2] == want[1][2]
+                      for p in pairs_monitor)
+          and sorted(pairs_monitor) == sorted(want),
+          repr(pairs_monitor) + out + err)
 
     # ------------------------------------------- invalid settings is refused
     HOME3 = os.path.join(T, "home3")
@@ -1683,6 +1708,32 @@ try:
         decision = None
     check("hooks: bash-guard refuses an agent write under guardrails",
           code == 0 and decision == "deny", out + err)
+
+    payload["tool_name"] = "Monitor"
+    payload["tool_input"] = {
+        "command": "cat > %s <<'E'" % shlex.quote(target),
+        "description": "probe", "timeout_ms": 1000}
+    code, out, err = run([sys.executable,
+                          os.path.join(ROOT, "hooks", "bash-guard.py")],
+                         env={"HOME": guard_home},
+                         data=json.dumps(payload).encode())
+    try:
+        decision = json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+    except Exception:
+        decision = None
+    check("hooks: bash-guard refuses an agent Monitor write under guardrails",
+          code == 0 and decision == "deny", out + err)
+
+    payload["tool_name"] = "Monitor"
+    payload["tool_input"] = {
+        "command": "tail -f /tmp/x.log | grep --line-buffered ERROR",
+        "description": "probe", "timeout_ms": 1000}
+    code, out, err = run([sys.executable,
+                          os.path.join(ROOT, "hooks", "bash-guard.py")],
+                         env={"HOME": guard_home},
+                         data=json.dumps(payload).encode())
+    check("hooks: bash-guard allows an agent Monitor tail",
+          code == 0 and out == "", out + err)
 
 finally:
     restore_all()

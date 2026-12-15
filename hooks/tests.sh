@@ -6,6 +6,7 @@ cd "$(dirname "$0")" || exit 1
 exec python3 - <<'PY'
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -322,6 +323,172 @@ try:
 except Exception:
     logged = ""
 check("bash-guard: every refusal is logged", "refused" in logged, logged[:400])
+
+# ----------------------------------- real paths, case and types (HK2)
+GITW = os.path.join(TMP, "gitwork")
+os.makedirs(os.path.join(GITW, ".git"))
+os.symlink(os.path.join(TMP, "outside", "repo"),
+           os.path.join(SCRATCH, "link-out"))
+os.makedirs(os.path.join(SCRATCH, "inner"))
+os.symlink(os.path.join(SCRATCH, "inner"), os.path.join(SCRATCH, "link-in"))
+
+
+def cg_write_check(name, path, want_deny):
+    code, out, err = run_guard(
+        CG, hook(tool_input={"file_path": path}, **w))
+    ok = code == 0 and (decision(out) == "deny" if want_deny else out == "")
+    check(name, ok, out + err)
+
+
+def bg_check(name, command, want_deny):
+    code, out, err = run_guard(BG, bash(command))
+    ok = code == 0 and (decision(out) == "deny" if want_deny else out == "")
+    check(name, ok, "cmd=%r out=%r err=%r" % (command, out, err))
+
+
+if sys.platform == "darwin":
+    for rel in ("~/.claude/FLASH-GUARD.OFF",
+                "~/.claude/Settings.json",
+                "~/.Claude/settings.json",
+                "~/.Claude/guardrails/signing-public.pem",
+                "~/.Claude/guardrails/RULES.md",
+                "~/.Claude/guardrails/manifest.json"):
+        cg_write_check("code-guard: agent Write %s denies" % rel,
+                       os.path.expanduser(rel), True)
+    cg_write_check(
+        "code-guard: agent Write ~/.Claude/projects/x/memory/note.md allowed",
+        os.path.expanduser("~/.Claude/projects/x/memory/note.md"), False)
+    cg_write_check("code-guard: agent Write /private/TMP/x/a.ts allowed",
+                   "/private/TMP/x/a.ts", False)
+    bg_check("bash-guard: agent touch ~/.claude/FLASH-GUARD.OFF denies",
+             "touch ~/.claude/FLASH-GUARD.OFF", True)
+    bg_check("bash-guard: agent redirect to ~/.Claude/settings.json denies",
+             "echo {} > ~/.Claude/settings.json", True)
+    bg_check("bash-guard: agent rm ~/.Claude/guardrails/manifest.json denies",
+             "rm -f ~/.Claude/guardrails/manifest.json", True)
+    bg_check("bash-guard: agent redirect to /private/TMP/a.ts allows",
+             "echo hi > /private/TMP/a.ts", False)
+
+cg_write_check(
+    "code-guard: agent Write ~/.claude/projects/x/memory/note.md allowed",
+    os.path.expanduser("~/.claude/projects/x/memory/note.md"), False)
+cg_write_check("code-guard: agent Write /tmp/../Users/x/repo/src/a.ts denies",
+               "/tmp/../Users/x/repo/src/a.ts", True)
+cg_write_check(
+    "code-guard: agent Write through a scratchpad link to a repo denies",
+    os.path.join(SCRATCH, "link-out", "src", "a.ts"), True)
+cg_write_check(
+    "code-guard: agent Write through a scratchpad link inside the scratchpad allowed",
+    os.path.join(SCRATCH, "link-in", "a.ts"), False)
+cg_write_check("code-guard: agent Write /tmp/x/a.ts allowed",
+               "/tmp/x/a.ts", False)
+cg_write_check("code-guard: agent Write /var/folders/zz/x/a.ts allowed",
+               "/var/folders/zz/x/a.ts", False)
+
+for name in ("PACKAGE.JSON", "MAKEFILE", "dockerfile",
+             "App.xcodeproj/project.pbxproj", "Base.xcconfig",
+             "App.entitlements", "Localizable.xcstrings", "Main.storyboard",
+             "View.xib", "a.less", "a.sass", "build.gradle", "a.ps1",
+             "a.fish", "flake.nix", "A.TS", ".GITHUB/WORKFLOWS/x.json"):
+    cg_write_check("code-guard: agent Write %s denies" % name,
+                   "/Users/x/repo/" + name, True)
+
+for name in ("bin/deploy", "scripts/release", "tools/lint"):
+    cg_write_check("code-guard: agent Write gitwork/%s denies" % name,
+                   os.path.join(GITW, name), True)
+for name in ("docs/LICENSE", "bin/sub/deploy", "bin/notes.txt"):
+    cg_write_check("code-guard: agent Write gitwork/%s allowed" % name,
+                   os.path.join(GITW, name), False)
+
+cg_write_check("code-guard: agent Write /Users/x/nogit/bin/deploy allowed",
+               "/Users/x/nogit/bin/deploy", False)
+cg_write_check("code-guard: agent Write /Users/x/repo/notes.txt allowed",
+               "/Users/x/repo/notes.txt", False)
+
+bg_check("bash-guard: agent redirect via /tmp/.. into a repo denies",
+         "cat > /tmp/../Users/x/repo/src/a.ts <<'E'", True)
+bg_check("bash-guard: agent redirect through a scratchpad link to a repo denies",
+         "cat > %s <<'E'" % shlex.quote(
+             os.path.join(SCRATCH, "link-out", "src", "a.ts")), True)
+bg_check("bash-guard: agent redirect to PACKAGE.JSON denies",
+         "cat > /Users/x/repo/PACKAGE.JSON <<'E'", True)
+bg_check("bash-guard: agent redirect to gitwork/bin/deploy denies",
+         "cat > %s <<'E'" % shlex.quote(
+             os.path.join(GITW, "bin", "deploy")), True)
+bg_check("bash-guard: agent redirect to gitwork/docs/LICENSE allows",
+         "cat > %s <<'E'" % shlex.quote(
+             os.path.join(GITW, "docs", "LICENSE")), False)
+
+# ------------------------------------------------- shell shapes (HK3)
+FOLDER = os.path.join(TMP, "repo-dir")
+os.makedirs(FOLDER)
+QFOLDER = shlex.quote(FOLDER)
+
+hk3_deny = [
+    ("bash-guard: X=1 cp into a repo denies",
+     "X=1 cp /tmp/a.ts /Users/x/repo/src/a.ts"),
+    ("bash-guard: A=1 B=2 cp into a repo denies",
+     "A=1 B=2 cp /tmp/a.ts /Users/x/repo/src/a.ts"),
+    ("bash-guard: X=1 claude denies", "X=1 claude -p hi"),
+    ("bash-guard: cp into a folder with a trailing slash denies",
+     "cp /tmp/a.ts /Users/x/repo/src/"),
+    ("bash-guard: cp into an existing folder denies",
+     "cp /tmp/a.ts " + QFOLDER),
+    ("bash-guard: mv into an existing folder denies",
+     "mv /tmp/a.ts " + QFOLDER),
+    ("bash-guard: install into a folder denies",
+     "install -m 644 /tmp/a.ts /Users/x/repo/src/"),
+    ("bash-guard: cp two files into a folder denies",
+     "cp /tmp/a.txt /tmp/b.ts /Users/x/repo/src"),
+    ("bash-guard: dd of= into a repo denies",
+     "dd if=/tmp/a.ts of=/Users/x/repo/src/a.ts"),
+    ("bash-guard: ln -sf into a repo denies",
+     "ln -sf /tmp/a.ts /Users/x/repo/src/a.ts"),
+    ("bash-guard: ln -s into a repo folder denies",
+     "ln -s /tmp/a.ts /Users/x/repo/src/"),
+    ("bash-guard: ln -s with one operand denies", "ln -s /tmp/a.ts"),
+    ("bash-guard: >| into a repo denies",
+     "echo x >| /Users/x/repo/a.ts"),
+    ("bash-guard: a pipe after >| still splits denies",
+     "echo x >| /tmp/a.txt | claude -p hi"),
+    ("bash-guard: an escaped > before a pipe still splits denies",
+     "echo \\>| claude -p hi"),
+    ("bash-guard: >& into a repo denies",
+     "echo x >& /Users/x/repo/a.ts"),
+    ("bash-guard: 2>& into a repo denies",
+     "echo x 2>& /Users/x/repo/a.ts"),
+    ("bash-guard: 1>& with no blank into a repo denies",
+     "echo x 1>&/Users/x/repo/a.ts"),
+    ("bash-guard: <> into a repo denies",
+     "echo x <> /Users/x/repo/a.ts"),
+    ("bash-guard: 3<> into a repo denies",
+     "cat 3<> /Users/x/repo/a.ts"),
+]
+for name, cmd in hk3_deny:
+    bg_check(name, cmd, True)
+
+hk3_allow = [
+    ("bash-guard: X=1 cargo test allows", "X=1 cargo test"),
+    ("bash-guard: X=1 cp within /tmp allows",
+     "X=1 cp /tmp/a.ts /tmp/b.ts"),
+    ("bash-guard: cp a note into a repo folder allows",
+     "cp /tmp/a.txt /Users/x/repo/docs/"),
+    ("bash-guard: cp code into a /tmp folder allows",
+     "cp /tmp/a.ts /tmp/dir/"),
+    ("bash-guard: dd of= /tmp allows",
+     "dd if=/dev/zero of=/tmp/a.bin count=1"),
+    ("bash-guard: ln -s into /tmp allows",
+     "ln -s /Users/x/repo/a.ts /tmp/link.ts"),
+    ("bash-guard: 2>&1 allows", "cargo test 2>&1 | tail -5"),
+    ("bash-guard: >&2 allows", "echo x >&2"),
+    ("bash-guard: 3>&- allows", "exec 3>&-"),
+    ("bash-guard: >| into /tmp allows", "echo hi >| /tmp/a.ts"),
+    ("bash-guard: <> on /tmp allows", "cat <> /tmp/a.ts"),
+    ("bash-guard: redirect and 2>&1 into /tmp allows",
+     "grep -r foo . > /tmp/out.txt 2>&1"),
+]
+for name, cmd in hk3_allow:
+    bg_check(name, cmd, False)
 
 # ------------------------------------------------------------ subagent-start
 RULE = (

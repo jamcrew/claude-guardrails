@@ -5,10 +5,11 @@ Mario's rule (~/.claude/CLAUDE.md, "Delegating code work"): DeepSeek Flash on
 the opencode Go subscription writes the code; Claude sessions and their agents
 brief, review and gate. code-guard.py covers Edit and Write; this covers the
 shell routes an agent could use instead: redirects, tee, sed -i, perl -i,
-cp/mv/install/rsync/ditto, touch/rm of the harness, patch and git apply, and
-python -c open(). A whole folder copied to a destination outside the scratch
-places counts as a code write, whether the copy is recursive (-r, -R, -a,
---recursive, --archive; rsync and ditto always are) or a source is a folder.
+cp/mv/install/rsync/ditto, dd of=, ln, touch/rm of the harness, patch and git
+apply, and python -c open(). A whole folder copied to a destination outside
+the scratch places counts as a code write, whether the copy is recursive (-r,
+-R, -a, --recursive, --archive; rsync and ditto always are) or a source is a
+folder.
 It looks inside nested shells too: `sh -c ...`, `eval ...`
 and `xargs sh -c ...` are judged as whole commands, up to three levels deep.
 It also refuses an agent running the `claude` CLI, and running opencode without
@@ -31,6 +32,8 @@ CODE = {
     "zsh", "bash", "rb", "php", "cs", "css", "scss", "html", "vue", "svelte",
     "sql", "lua", "uc", "metal", "dart", "scala", "ex", "exs", "pl",
     "astro", "mdx", "yml", "yaml", "toml", "tf", "proto", "graphql",
+    "pbxproj", "xcconfig", "entitlements", "xcstrings", "storyboard", "xib",
+    "less", "sass", "gradle", "ps1", "fish", "nix",
 }
 CODE_NAMES = {"Dockerfile", "Makefile", "Justfile", "Containerfile"}
 BUILD_NAMES = {
@@ -40,6 +43,7 @@ BUILD_NAMES = {
 }
 WORKFLOWS = "/.github/workflows/"
 SCRATCH = ("/tmp/", "/private/tmp/", "/private/var/folders/", "/var/folders/")
+FOLD_CASE = sys.platform == "darwin"
 FLASH_MODEL = "opencode-go/deepseek-v4.1-flash"
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 COPY_HEADS = ("cp", "mv", "install", "rsync", "ditto")
@@ -84,6 +88,10 @@ def claude_dir():
             or os.path.expanduser("~/.claude"))
 
 
+def fold(path):
+    return path.lower() if FOLD_CASE else path
+
+
 def protected_entries():
     home = os.path.expanduser("~")
     cdir = os.path.join(home, ".claude")
@@ -108,15 +116,15 @@ def is_protected(path):
     if not path:
         return False
     try:
-        real = os.path.realpath(os.path.expanduser(path))
+        real = fold(os.path.realpath(os.path.expanduser(path)))
     except Exception:
         return False
     files, dirs = protected_entries()
     for f in files:
-        if real == os.path.realpath(os.path.expanduser(f)):
+        if real == fold(os.path.realpath(os.path.expanduser(f))):
             return True
     for d in dirs:
-        rd = os.path.realpath(os.path.expanduser(d))
+        rd = fold(os.path.realpath(os.path.expanduser(d)))
         if real == rd or real.startswith(rd + os.sep):
             return True
     return False
@@ -125,36 +133,46 @@ def is_protected(path):
 def in_scratch(path, scratchpad):
     if not path:
         return False
-    expanded = os.path.expanduser(path)
     try:
-        real = os.path.realpath(expanded)
+        real = fold(os.path.realpath(os.path.expanduser(path)))
     except Exception:
-        real = expanded
-    for raw in (expanded, real):
-        for s in SCRATCH:
-            if raw.startswith(s) or raw.rstrip("/") == s.rstrip("/"):
-                return True
+        return False
+    roots = [fold(os.path.realpath(s)) for s in SCRATCH]
     if scratchpad:
-        sp = os.path.realpath(os.path.expanduser(scratchpad))
-        if real == sp or real.startswith(sp + os.sep):
-            return True
-        sp_raw = os.path.expanduser(scratchpad)
-        if expanded == sp_raw or expanded.startswith(sp_raw + os.sep):
+        roots.append(fold(os.path.realpath(os.path.expanduser(scratchpad))))
+    for root in roots:
+        if real == root or real.startswith(root + os.sep):
             return True
     return False
 
 
+def code_name(p, expanded):
+    base = os.path.basename(p)
+    if base.lower() in {n.lower() for n in CODE_NAMES | BUILD_NAMES}:
+        return True
+    if WORKFLOWS in p.lower():
+        return True
+    if "." in base:
+        return base.rsplit(".", 1)[-1].lower() in CODE
+    if expanded.endswith("/") or os.path.isdir(p):
+        return False
+    parent = os.path.dirname(p)
+    if os.path.basename(parent).lower() not in ("bin", "scripts", "tools"):
+        return False
+    d = parent
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return True
+        up = os.path.dirname(d)
+        if up == d:
+            return False
+        d = up
+
+
 def is_code_path(path):
     expanded = os.path.expanduser(path).replace("\\", "/")
-    base = os.path.basename(expanded)
-    if base in CODE_NAMES or base in BUILD_NAMES:
-        return True
-    probe = expanded if expanded.startswith("/") else "/" + expanded
-    if WORKFLOWS in probe:
-        return True
-    if "." not in base:
-        return False
-    return base.rsplit(".", 1)[-1].lower() in CODE
+    return (code_name(os.path.abspath(expanded), expanded)
+            or code_name(os.path.realpath(expanded), expanded))
 
 
 def log_refusal(d, target):
@@ -211,6 +229,18 @@ def split_segments(text):
             i += 1
             continue
         if ch == "|":
+            keep = False
+            if cur and cur[-1] == ">":
+                backslashes = 0
+                k = len(cur) - 2
+                while k >= 0 and cur[k] == "\\":
+                    backslashes += 1
+                    k -= 1
+                keep = backslashes % 2 == 0
+            if keep:
+                cur.append(ch)
+                i += 1
+                continue
             segs.append("".join(cur))
             cur = []
             i += 2 if text[i:i + 2] == "||" else 1
@@ -240,6 +270,9 @@ def head_index(tokens):
     """Skip leading `env VAR=x`, nohup, exec and time wrappers."""
     i = 0
     while i < len(tokens):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[i]):
+            i += 1
+            continue
         base = os.path.basename(tokens[i])
         if base in ("nohup", "exec", "time"):
             i += 1
@@ -321,6 +354,20 @@ def whole_source(arg, cwd):
         return False
 
 
+def folder_targets(dest, sources, cwd):
+    if not dest or not sources:
+        return []
+    if not whole_source(dest, cwd) and len(sources) == 1:
+        return []
+    out = []
+    for source in sources:
+        name = os.path.basename(source.rstrip("/"))
+        if name in ("", ".", ".."):
+            continue
+        out.append(os.path.join(dest, name))
+    return out
+
+
 def copy_dest_in_scratch(dest, scratchpad):
     """Only a destination that names a scratch place outright is one.
 
@@ -355,11 +402,12 @@ def redirect_targets(seg):
             i += 1
             continue
         if ch == ">":
-            if i > 0 and seg[i - 1] == "<":
-                i += 1
-                continue
             j = i + 1
             if j < n and seg[j] == ">":
+                j += 1
+            if j < n and seg[j] == "|":
+                j += 1
+            if j < n and seg[j] == "&":
                 j += 1
             while j < n and seg[j] in " \t":
                 j += 1
@@ -378,14 +426,18 @@ def redirect_targets(seg):
                         break
                     buf.append(seg[k])
                     k += 1
-                out.append("".join(buf))
+                word = "".join(buf)
                 i = k + 1
+                if not re.match(r"^[0-9]+-?$", word) and word != "-":
+                    out.append(word)
                 continue
             k = j
             while k < n and seg[k] not in " \t;&|<>":
                 k += 1
-            out.append(seg[j:k])
+            word = seg[j:k]
             i = k
+            if not re.match(r"^[0-9]+-?$", word) and word != "-":
+                out.append(word)
             continue
         i += 1
     return out
@@ -497,12 +549,31 @@ def judge_segment(d, seg, depth=0):
             dest = ops[-1] if ops else args[-1]
             sources = ops[:-1] if ops else args[:-1]
             check_target(dest, scratchpad)
+            if head in ("cp", "mv", "install", "rsync"):
+                for path in folder_targets(dest, sources, d.get("cwd") or ""):
+                    check_target(path, scratchpad)
             # A whole folder copied out of the scratch places is a code write.
             if dest and sources and not copy_dest_in_scratch(dest, scratchpad):
                 if (head in ("rsync", "ditto") or recursive_flag(args)
                         or any(whole_source(s, d.get("cwd") or "")
                                for s in sources)):
                     raise Refuse(SOURCE_REASON, dest)
+
+    if head == "dd":
+        for t in args:
+            if t.startswith("of="):
+                check_target(t[3:], scratchpad)
+
+    if head == "ln":
+        ops = copy_operands(args)
+        if len(ops) == 1:
+            name = os.path.basename(ops[0].rstrip("/"))
+            if name not in ("", ".", ".."):
+                check_target(name, scratchpad)
+        elif len(ops) >= 2:
+            check_target(ops[-1], scratchpad)
+            for path in folder_targets(ops[-1], ops[:-1], d.get("cwd") or ""):
+                check_target(path, scratchpad)
 
     if head in ("touch", "rm"):
         for t in args:

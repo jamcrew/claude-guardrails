@@ -5,14 +5,14 @@
     "flash/briefs/RESEARCH-TEMPLATE.md": "d129579ae60b6b65466ebb44101cc15f4f644528ca0f6244fe79b0ec3030f631",
     "flash/briefs/TEMPLATE.md": "582dc743c729679dcd8a016ab0fa1eee5e2268a96b43005b55ff1c21d471c85f",
     "flash/flash": "3baa96db05c96faf4ebe4583677681c71415da2bd87d6fa68d1d2cb722aa3a1c",
-    "hooks/bash-guard.py": "6f9b696ee375f24bb45bc63c991337a8d2c4a9fb1aff27ca6384929cd584b132",
-    "hooks/code-guard.py": "3c2a954c2693e43ffdb89efda3b08ed9974d0425ba4de1150e907ba572fc8d5d",
+    "hooks/bash-guard.py": "557976dada1894399a1ffab62c48134fb8e8f4452d8b110368c7b77836822005",
+    "hooks/code-guard.py": "0bbcb0db868de344bdd0bff251baafefc21e73b8894924a71818440ae65f4bba",
     "hooks/session-start.py": "3485ea9471712f2b7d9513acb52775caf3e481c53a016bda4a8abcfb026d1e32",
     "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
-    "install.sh": "3a06f4c590e3c8fb520730037b27f3d129d69c8e0a140d5734a22469a76e886e",
+    "install.sh": "23df6f721230420d3762fa0344fecdf1275f7b4af339323b7bb3596bb4c7691c",
     "rules/RULES.md": "bbe56eaa4d45d43c0e95e8d2eb744d8bc0b6c4fc8a4784ea3d3068e452f4e2fe",
     "update.sh": "e783cff723d21a57f35797f584bcfb6f848866b9ec3dbc90b10896ade8a5b425"
   },
-  "version": 14
+  "version": 15
 }

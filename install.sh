@@ -289,7 +289,7 @@ COMMANDS = {
 WANTED = [
     ("PreToolUse", "Write|Edit|MultiEdit|NotebookEdit",
      COMMANDS["code-guard.py"], 10),
-    ("PreToolUse", "Bash", COMMANDS["bash-guard.py"], 10),
+    ("PreToolUse", "Bash|Monitor", COMMANDS["bash-guard.py"], 10),
     ("SubagentStart", None, COMMANDS["subagent-start.py"], 5),
     ("SessionStart", "startup|resume|clear|compact",
      COMMANDS["session-start.py"], 5),
