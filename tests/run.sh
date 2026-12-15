@@ -784,6 +784,82 @@ try:
           read(md7).decode().splitlines().count(
               "@~/.claude/guardrails/RULES.md") == 1)
 
+    # -------------------------------------- AGENTS.md shared half from RULES.md
+    HEAD = b"# Mario \xc2\xb7 Shared Rules (public)"
+    PRIV = b"# Codex notes\r\nfirst line with spaces   \nsee " + HEAD + \
+        b" below\n  " + HEAD + b"\nnon-ascii \xc3\xa9\xc2\xb7\n---\n\n"
+    RULES = read(os.path.join(ROOT, "rules", "RULES.md"))
+
+    home_agents = os.path.join(T, "home-agents")
+    agents = os.path.join(home_agents, "AGENTS.md")
+    write(agents, PRIV + HEAD + b"\n\nold shared text\n" + HEAD +
+          b"\nsecond copy\n")
+    os.chmod(agents, 0o600)
+    code, out, err = install(home_agents)
+    check("install: AGENTS.md shared half is RULES.md, private half kept",
+          code == 0 and read(agents) == PRIV + RULES
+          and out.strip() == "guardrails 0 installed", repr(out + err))
+    check("install: AGENTS.md rewrite keeps its mode",
+          mode(agents) == 0o600, oct(mode(agents)))
+    before_agents = read(agents)
+    os.utime(agents, (1700000000, 1700000000))
+    code, out, err = install(home_agents)
+    check("install: a second install leaves AGENTS.md unwritten",
+          code == 0 and read(agents) == before_agents
+          and os.stat(agents).st_mtime_ns == 1700000000 * 10**9,
+          repr(out + err))
+
+    home_agents_missing = os.path.join(T, "home-agents-missing")
+    agents_missing = os.path.join(home_agents_missing, "AGENTS.md")
+    code, out, err = install(home_agents_missing)
+    check("install: a missing AGENTS.md is left alone and named",
+          code == 0 and not os.path.lexists(agents_missing)
+          and "guardrails: ~/AGENTS.md not found; left alone" in err
+          and out.strip() == "guardrails 0 installed", repr(out + err))
+
+    home_agents_nohead = os.path.join(T, "home-agents-nohead")
+    agents_nohead = os.path.join(home_agents_nohead, "AGENTS.md")
+    write(agents_nohead, PRIV + b"no shared part\n")
+    before_nohead = read(agents_nohead)
+    code, out, err = install(home_agents_nohead)
+    check("install: AGENTS.md without the heading is untouched",
+          code == 0 and read(agents_nohead) == before_nohead
+          and "guardrails: ~/AGENTS.md has no shared rules heading; "
+              "left alone" in err, repr(out + err))
+
+    home_agents_link = os.path.join(T, "home-agents-link")
+    agents_link = os.path.join(home_agents_link, "AGENTS.md")
+    agents_real = os.path.join(home_agents_link, "notes", "AGENTS.md")
+    write(agents_real, PRIV + HEAD + b"\nold\n")
+    os.symlink("notes/AGENTS.md", agents_link)
+    code, out, err = install(home_agents_link)
+    check("install: a symlinked AGENTS.md stays a link",
+          code == 0 and os.path.islink(agents_link)
+          and read(agents_real) == PRIV + RULES, repr(out + err))
+
+    kit_plain = copy_kit(os.path.join(T, "kit-plain-rules"))
+    write(os.path.join(kit_plain, "rules", "RULES.md"), b"plain rules\n")
+    home_agents_plain = os.path.join(T, "home-agents-plain-rules")
+    agents_plain = os.path.join(home_agents_plain, "AGENTS.md")
+    write(agents_plain, PRIV + HEAD + b"\nold\n")
+    code, out, err = run(
+        ["sh", os.path.join(kit_plain, "install.sh"), kit_plain],
+        env={"HOME": home_agents_plain, "GUARDRAILS_NO_LAUNCHCTL": "1"})
+    check("install: a RULES.md without the heading gets the heading line",
+          code == 0
+          and read(agents_plain) == PRIV + HEAD + b"\n" + b"plain rules\n",
+          repr(out + err))
+
+    leftover = []
+    for h in (home_agents, home_agents_missing, home_agents_nohead,
+              home_agents_link, home_agents_plain):
+        for dirpath, _, names in os.walk(h):
+            for name in names:
+                if name.startswith(".agents-md."):
+                    leftover.append(os.path.join(dirpath, name))
+    check("install: no AGENTS.md temp file is left behind",
+          leftover == [], repr(leftover))
+
     # --------------------------------------------- picking the python3 launcher
     pfirst = os.path.join(T, "py-first")
     os.makedirs(pfirst)

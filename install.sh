@@ -3,10 +3,10 @@
 #
 # Copies the rules, the hook scripts and the updater into
 # ~/.claude/guardrails/, merges the four hook entries into
-# ~/.claude/settings.json, points ~/.claude/CLAUDE.md at the rules, and
-# schedules update.sh once a day with a LaunchAgent. The agent runs a launcher
-# named "JamCrew Guardrails", so macOS lists the background item by that name
-# instead of "sh".
+# ~/.claude/settings.json, points ~/.claude/CLAUDE.md at the rules, rewrites
+# the shared half of ~/AGENTS.md, and schedules update.sh once a day with a
+# LaunchAgent. The agent runs a launcher named "JamCrew Guardrails", so macOS
+# lists the background item by that name instead of "sh".
 #
 # Set GUARDRAILS_NO_LAUNCHCTL=1 to skip launchctl (tests do this).
 set -u
@@ -398,6 +398,88 @@ if not has_line:
         except Exception:
             pass
         raise
+PY
+
+# ~/AGENTS.md keeps its private half and takes the shared rules from RULES.md.
+"$PY" - "$HOME_DIR/AGENTS.md" "$KIT/rules/RULES.md" <<'PY' || exit 1
+import os
+import sys
+import tempfile
+
+HEADING = "# Mario · Shared Rules (public)".encode("utf-8")
+path = sys.argv[1]
+rules_path = sys.argv[2]
+
+
+def say(message):
+    sys.stderr.write("guardrails: %s\n" % message)
+    sys.stderr.flush()
+
+
+if not os.path.exists(path):
+    say("~/AGENTS.md not found; left alone")
+    sys.exit(0)
+
+target = os.path.realpath(path) if os.path.islink(path) else path
+
+try:
+    with open(target, "rb") as f:
+        old = f.read()
+except OSError as e:
+    say("cannot update ~/AGENTS.md (%s); left alone" % e)
+    sys.exit(0)
+
+marker = None
+start = 0
+while True:
+    end = old.find(b"\n", start)
+    line = old[start:] if end == -1 else old[start:end]
+    if line == HEADING:
+        marker = start
+        break
+    if end == -1:
+        break
+    start = end + 1
+
+if marker is None:
+    say("~/AGENTS.md has no shared rules heading; left alone")
+    sys.exit(0)
+
+try:
+    with open(rules_path, "rb") as f:
+        rules = f.read()
+except OSError as e:
+    say("cannot update ~/AGENTS.md (%s); left alone" % e)
+    sys.exit(0)
+
+if rules.split(b"\n", 1)[0] == HEADING:
+    shared = rules
+else:
+    shared = HEADING + b"\n" + rules
+
+new = old[:marker] + shared
+if new == old:
+    sys.exit(0)
+
+try:
+    old_mode = os.stat(target).st_mode & 0o777
+    folder = os.path.dirname(target)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".agents-md.",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+        os.chmod(tmp, old_mode)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+except OSError as e:
+    say("cannot update ~/AGENTS.md (%s); left alone" % e)
+    sys.exit(0)
 PY
 
 # Daily LaunchAgent, absolute paths expanded now. ProgramArguments holds only

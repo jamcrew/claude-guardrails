@@ -29,6 +29,11 @@ alone, makes `~/.claude/CLAUDE.md` import `@~/.claude/guardrails/RULES.md`
 once, and writes the LaunchAgent
 `~/Library/LaunchAgents/com.jamcrew.claude-guardrails.plist`.
 
+It also rewrites everything from the line `# Mario · Shared Rules (public)`
+down in `~/AGENTS.md` (Codex's rules) with `rules/RULES.md` and keeps
+everything above it byte for byte. A missing `~/AGENTS.md`, or one without
+that line, is left alone and install says so in one line.
+
 It also writes an executable launcher named exactly `JamCrew Guardrails` in
 `~/.claude/guardrails/` (0755), which execs `sh update.sh`. The LaunchAgent
 runs that launcher, so macOS names the background item "JamCrew Guardrails"

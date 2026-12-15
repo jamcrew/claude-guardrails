@@ -10,9 +10,9 @@
     "hooks/session-start.py": "3485ea9471712f2b7d9513acb52775caf3e481c53a016bda4a8abcfb026d1e32",
     "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
-    "install.sh": "23df6f721230420d3762fa0344fecdf1275f7b4af339323b7bb3596bb4c7691c",
+    "install.sh": "b84850440dc141c946bfe634759603cafb84caa7fbcda2ba1acdf2c3f593c03d",
     "rules/RULES.md": "bbe56eaa4d45d43c0e95e8d2eb744d8bc0b6c4fc8a4784ea3d3068e452f4e2fe",
     "update.sh": "e783cff723d21a57f35797f584bcfb6f848866b9ec3dbc90b10896ade8a5b425"
   },
-  "version": 15
+  "version": 16
 }
