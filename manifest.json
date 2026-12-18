@@ -1,6 +1,6 @@
 {
   "files": {
-    "flash/RESEARCH-RULES.md": "7ff1d9721e744e2d79271c73a9d4a52c5c30ec1a70be1ff00eda3c85c16ed2fc",
+    "flash/RESEARCH-RULES.md": "155831febe595020d47a53d6ad88548de6026e3bc63620a77c461e2d72d7aa98",
     "flash/RULES.md": "09052fcd4d3f5055bcc448e635e1ba77d7e415cfd46bbc27846c7d8e024215aa",
     "flash/briefs/RESEARCH-TEMPLATE.md": "d129579ae60b6b65466ebb44101cc15f4f644528ca0f6244fe79b0ec3030f631",
     "flash/briefs/TEMPLATE.md": "582dc743c729679dcd8a016ab0fa1eee5e2268a96b43005b55ff1c21d471c85f",
@@ -11,8 +11,8 @@
     "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
     "install.sh": "b84850440dc141c946bfe634759603cafb84caa7fbcda2ba1acdf2c3f593c03d",
-    "rules/RULES.md": "725c0d609e748f82a1394573265bac2add558ea000dde1fb0ff26bcc3062b563",
+    "rules/RULES.md": "fb39f5e3b1341ed06d1e16e1e2df4dc35e9b3aa1d30cd4b4123e566431aa813a",
     "update.sh": "e783cff723d21a57f35797f584bcfb6f848866b9ec3dbc90b10896ade8a5b425"
   },
-  "version": 17
+  "version": 18
 }
