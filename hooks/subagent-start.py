@@ -12,7 +12,11 @@ RULE = (
     "as ~/.claude/bin/jamcrew/router/flash-task.sh), then read the whole diff "
     "and gate it. Security, concurrency and timing-sensitive code is written by "
     "Flash from a tight brief and reviewed by you line by line. If Flash fails "
-    "twice on one task, hand back to the session. Probes and throwaway tools go "
+    "twice on one task, hand back to the session. The one exception: if your "
+    "brief says Flash is out and you are the builder, you write the code "
+    "yourself with Edit and Write, only in a scratch copy under the session's "
+    "scratchpad with no git remote; you never commit or push, and if a write is "
+    "refused you stop and say so. Probes and throwaway tools go "
     "in the session's scratchpad. Keep agents short: usage is a budget."
 )
 

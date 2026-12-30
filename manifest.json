@@ -7,12 +7,12 @@
     "flash/flash": "3baa96db05c96faf4ebe4583677681c71415da2bd87d6fa68d1d2cb722aa3a1c",
     "hooks/bash-guard.py": "557976dada1894399a1ffab62c48134fb8e8f4452d8b110368c7b77836822005",
     "hooks/code-guard.py": "0bbcb0db868de344bdd0bff251baafefc21e73b8894924a71818440ae65f4bba",
-    "hooks/session-start.py": "3485ea9471712f2b7d9513acb52775caf3e481c53a016bda4a8abcfb026d1e32",
-    "hooks/subagent-start.py": "8584b3e0c17e60adbc78640db56f8b122eeddc316a5b5ea2bf2d5e8c8753ac65",
+    "hooks/session-start.py": "c871f1e1220b010ee388e8bf80c9995a70b736457750e0df4a29f4a8b3f26205",
+    "hooks/subagent-start.py": "7fcc7e4183eeab821e69f1d3be139d051e61962f5064121f246136451dae9c1e",
     "hooks/usage-report.py": "966c0dd40c03c85a23034e150da45aed696d5da0653a2b7d78b63179dd7e442d",
     "install.sh": "b84850440dc141c946bfe634759603cafb84caa7fbcda2ba1acdf2c3f593c03d",
-    "rules/RULES.md": "241bc221ed4db8421d6dbf621cd114a80907484ba25961ae434fcd72ed561881",
+    "rules/RULES.md": "ed4be4d50d875ae56bcfcb63e4ee3bab538d9118750f9ecaf23fd29ae4c41af2",
     "update.sh": "e783cff723d21a57f35797f584bcfb6f848866b9ec3dbc90b10896ade8a5b425"
   },
-  "version": 21
+  "version": 22
 }

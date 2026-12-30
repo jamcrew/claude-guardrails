@@ -18,7 +18,10 @@ TEXT = (
     "and gate. Every agent you start is told the rule and a guard refuses an "
     "agent's code writes. Only the session finishes by hand, after two failed "
     "Flash rounds, and says so. Workflows and Ultracode never change who writes "
-    "code."
+    "code. If a probe shows Flash is out on every account, Sonnet or Opus "
+    "builders write the code in scratch copies under the scratchpad, and their "
+    "brief says so in its first lines; the day Flash answers again, Flash "
+    "writes it."
 )
 REPORT_STALE_SECONDS = 6 * 3600
 
